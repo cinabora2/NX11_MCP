@@ -1,0 +1,10 @@
+[project]
+name = "nx-mcp"
+version = "1.0.0"
+description = "Zero-dependency, local-LLM-optimized Model Context Protocol (MCP) server for Siemens NX 11.0"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+nx-mcp = "server:main"

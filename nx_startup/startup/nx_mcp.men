@@ -1,0 +1,18 @@
+!*=============================================================================
+! NX 11.0 MCP Server Bridge MenuScript
+! Adds an "NX MCP" status menu inside Siemens NX 11.0
+!==============================================================================
+VERSION 120
+
+EDIT UG_GATEWAY_MAIN_MENUBAR
+
+TOP_MENU
+    CASCADE_BUTTON NX_MCP_TOP_MENU
+    LABEL NX MCP
+END_OF_TOP_MENU
+
+MENU NX_MCP_TOP_MENU
+    BUTTON NX_MCP_SHOW_STATUS
+    LABEL Bridge Status
+    ACTIONS NX_MCP_STATUS_ACTION
+END_OF_MENU

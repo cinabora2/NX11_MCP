@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "nx11-mcp": {
+      "command": "python",
+      "args": [
+        "C:\\Users\\Cinab\\Desktop\\Projeler\\nx_mcp\\server.py"
+      ],
+      "env": {
+        "NX_MCP_PORT": "19876",
+        "NX_MCP_AUTO_LAUNCH": "1"
+      }
+    }
+  }
+}
