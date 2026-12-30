@@ -28,6 +28,12 @@ RESOURCES = [
         "description": "Faces and edges of body 0 with types, normals, lengths, and indices for blends/chamfers/shells.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "nx://assembly/tree",
+        "name": "Assembly Tree & Constraints",
+        "description": "Recursive component hierarchy, placement poses, and native NX assembly constraints.",
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -79,6 +85,8 @@ def read_resource(uri, client):
         data = client.call("list_expressions", {})
     elif uri == "nx://part/topology":
         data = client.call("inspect_topology", {"body_index": 0, "limit": 80})
+    elif uri == "nx://assembly/tree":
+        data = client.call("assembly_list", {})
     else:
         raise KeyError("Unknown resource URI: %s" % uri)
 

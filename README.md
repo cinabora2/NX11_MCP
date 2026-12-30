@@ -106,7 +106,7 @@ python configs/ollama_bridge_example.py --model qwen2.5-coder:7b "C:\temp\flans.
 
 ---
 
-## Araç Kataloğu (30 Araç)
+## Araç Kataloğu (35 Araç)
 
 | Kategori | Araçlar |
 |---|---|
@@ -116,9 +116,10 @@ python configs/ollama_bridge_example.py --model qwen2.5-coder:7b "C:\temp\flans.
 | **Katı Primitifler & Boolean (5)** | `nx_create_block`, `nx_create_cylinder`, `nx_create_cone`, `nx_create_sphere`, `nx_boolean` |
 | **2D Eskiz & 3D Modelleme (3)** | `nx_create_sketch` (rect, circle, line, arc, polygon, polyline), `nx_extrude` (draft & symmetric), `nx_revolve` |
 | **Mühendislik Detayları (5)** | `nx_edge_blend` (akıllı kenar filtreli), `nx_chamfer`, `nx_shell` (akıllı yüzey filtreli), `nx_create_hole` (basit, counterbore, countersink), `nx_transform_body` (translate, rotate, mirror, linear/circular pattern) |
-| **Dışa/İçe Aktarım, Montaj & Scripting (3)** | `nx_export` (STL, STEP AP214/AP203, IGES, DXF, DWG, Parasolid `.x_t`), `nx_import` (STEP, IGES, Parasolid, `.prt` Assembly Component), `nx_run_nxopen_python` (canlı NX 11.0 içinde Python 3.4 NXOpen kodu çalıştırma) |
+| **Montaj (Assembly) & Kinematik (5)** | `nx_assembly_list`, `nx_assembly_add_component` (`position`, `rotation_deg`, `matrix_3x3`, `fix`), `nx_assembly_move_component` (çoklu bileşen 3B eksen/eklem döndürme), `nx_assembly_constrain` (`fix`, `touch`, `align`, `concentric`, `distance`, `parallel`, `perpendicular`, `angle`, `bond`, `align_lock`, `hinge`), `nx_assembly_manage` (`suppress`, `unsuppress`, `delete`, `rename`, `set_work_component`, `check_interference`) |
+| **Dışa/İçe Aktarım & Scripting (3)** | `nx_export` (STL, STEP AP214/AP203, IGES, DXF, DWG, Parasolid `.x_t`), `nx_import` (STEP, IGES, Parasolid, `.prt` bileşen), `nx_run_nxopen_python` (canlı NX 11.0 içinde Python 3.4 NXOpen kodu çalıştırma) |
 
-Ayrıca 4 MCP **Resource** (`nx://session/status`, `nx://part/summary`, `nx://part/expressions`, `nx://part/topology`) ve 4 MCP **Prompt** (`design_parametric_part`, `inspect_and_measure_part`, `prepare_for_3d_printing`, `modify_part_parameters`) dahildir.
+Ayrıca 5 MCP **Resource** (`nx://session/status`, `nx://part/summary`, `nx://part/expressions`, `nx://part/topology`, `nx://assembly/tree`) ve 4 MCP **Prompt** (`design_parametric_part`, `inspect_and_measure_part`, `prepare_for_3d_printing`, `modify_part_parameters`) dahildir.
 
 ---
 

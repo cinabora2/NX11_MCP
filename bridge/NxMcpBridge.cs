@@ -19,6 +19,7 @@ using NXOpen.UF;
 using NXOpen.Features;
 using NXOpen.GeometricUtilities;
 using NXOpen.Assemblies;
+using NXOpen.Positioning;
 using NXOpen.MenuBar;
 
 public class NxMcpBridge
@@ -200,6 +201,11 @@ public class NxMcpBridge
             case "export":              return CmdExport(p);
             case "import":              return CmdImport(p);
             case "run_nxopen_python":   return CmdRunNxOpenPython(p);
+            case "assembly_list":       return CmdAssemblyList(p);
+            case "assembly_add":        return CmdAssemblyAddComponent(p);
+            case "assembly_move":       return CmdAssemblyMoveComponent(p);
+            case "assembly_constrain":  return CmdAssemblyConstrain(p);
+            case "assembly_manage":     return CmdAssemblyManage(p);
             default:
                 return Err("Unknown bridge action: " + action);
         }
@@ -2305,5 +2311,472 @@ public class NxMcpBridge
             try { if (File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
             try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // H. Native NX 11.0 Assembly Management, Kinematics & Constraints
+    // -------------------------------------------------------------------------
+    private static Component FindComponentByName(Part p, string name)
+    {
+        if (p.ComponentAssembly == null || p.ComponentAssembly.RootComponent == null)
+            throw new InvalidOperationException("Active part has no assembly components yet.");
+        Component found = FindCompRecursive(p.ComponentAssembly.RootComponent, name);
+        if (found == null)
+            throw new ArgumentException("Assembly component not found: " + name);
+        return found;
+    }
+
+    private static Component FindCompRecursive(Component parent, string name)
+    {
+        foreach (Component c in parent.GetChildren())
+        {
+            if (string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(c.DisplayName, name, StringComparison.OrdinalIgnoreCase))
+                return c;
+            Component child = FindCompRecursive(c, name);
+            if (child != null) return child;
+        }
+        return null;
+    }
+
+    private static Dictionary<string, object> SerializeComponent(Component c)
+    {
+        Point3d pos;
+        Matrix3x3 orient;
+        c.GetPosition(out pos, out orient);
+        var children = new List<Dictionary<string, object>>();
+        foreach (Component ch in c.GetChildren()) children.Add(SerializeComponent(ch));
+
+        string partPath = null;
+        try
+        {
+            Part proto = c.Prototype as Part;
+            if (proto != null) partPath = proto.FullPath;
+        }
+        catch { }
+
+        return new Dictionary<string, object> {
+            { "name", c.Name },
+            { "display_name", c.DisplayName },
+            { "part_path", partPath },
+            { "suppressed", c.IsSuppressed },
+            { "position", new double[] { Math.Round(pos.X, 4), Math.Round(pos.Y, 4), Math.Round(pos.Z, 4) } },
+            { "matrix", new double[] {
+                Math.Round(orient.Xx, 5), Math.Round(orient.Xy, 5), Math.Round(orient.Xz, 5),
+                Math.Round(orient.Yx, 5), Math.Round(orient.Yy, 5), Math.Round(orient.Yz, 5),
+                Math.Round(orient.Zx, 5), Math.Round(orient.Zy, 5), Math.Round(orient.Zz, 5)
+            }},
+            { "children", children }
+        };
+    }
+
+    private static Matrix3x3 AxisAngleMatrix(Vector3d axis, double angleDeg)
+    {
+        Vector3d u = Normalize(axis.X, axis.Y, axis.Z);
+        double rad = angleDeg * Math.PI / 180.0;
+        double c = Math.Cos(rad), s = Math.Sin(rad), t = 1.0 - c;
+        return new Matrix3x3 {
+            Xx = t * u.X * u.X + c,       Xy = t * u.X * u.Y - s * u.Z, Xz = t * u.X * u.Z + s * u.Y,
+            Yx = t * u.X * u.Y + s * u.Z, Yy = t * u.Y * u.Y + c,       Yz = t * u.Y * u.Z - s * u.X,
+            Zx = t * u.X * u.Z - s * u.Y, Zy = t * u.Y * u.Z + s * u.X, Zz = t * u.Z * u.Z + c
+        };
+    }
+
+    private static Matrix3x3 ParseOrientation(Dictionary<string, object> prm)
+    {
+        if (prm.ContainsKey("matrix_3x3") && prm["matrix_3x3"] is IEnumerable)
+        {
+            var vals = new List<double>();
+            foreach (var v in (IEnumerable)prm["matrix_3x3"])
+                vals.Add(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture));
+            if (vals.Count >= 9)
+            {
+                return new Matrix3x3 {
+                    Xx = vals[0], Xy = vals[1], Xz = vals[2],
+                    Yx = vals[3], Yy = vals[4], Yz = vals[5],
+                    Zx = vals[6], Zy = vals[7], Zz = vals[8]
+                };
+            }
+        }
+        double[] rot = Vec3(prm, "rotation_deg", 0, 0, 0);
+        return EulerZyxMatrix(rot[0], rot[1], rot[2]);
+    }
+
+    private static Dictionary<string, object> CmdAssemblyList(Dictionary<string, object> prm)
+    {
+        Part p = RequireWorkPart();
+        var compList = new List<Dictionary<string, object>>();
+        if (p.ComponentAssembly != null && p.ComponentAssembly.RootComponent != null)
+        {
+            foreach (Component c in p.ComponentAssembly.RootComponent.GetChildren())
+                compList.Add(SerializeComponent(c));
+        }
+
+        var constraintList = new List<Dictionary<string, object>>();
+        try
+        {
+            if (p.ComponentAssembly != null && p.ComponentAssembly.Positioner != null)
+            {
+                foreach (Constraint con in p.ComponentAssembly.Positioner.Constraints)
+                {
+                    ComponentConstraint cc = con as ComponentConstraint;
+                    var refs = new List<string>();
+                    if (cc != null)
+                    {
+                        foreach (ConstraintReference cr in cc.GetReferences())
+                        {
+                            Component mc = cr.GetMovableObject() as Component;
+                            if (mc != null) refs.Add(mc.DisplayName);
+                        }
+                    }
+                    constraintList.Add(new Dictionary<string, object> {
+                        { "name", con.Name },
+                        { "type", con.ConstraintType.ToString() },
+                        { "alignment", con.ConstraintAlignment.ToString() },
+                        { "status", con.GetConstraintStatus().ToString() },
+                        { "components", refs }
+                    });
+                }
+            }
+        }
+        catch { }
+
+        return Ok(new Dictionary<string, object> {
+            { "assembly_part", p.FullPath },
+            { "component_count", compList.Count },
+            { "components", compList },
+            { "constraint_count", constraintList.Count },
+            { "constraints", constraintList }
+        });
+    }
+
+    private static Dictionary<string, object> CmdAssemblyAddComponent(Dictionary<string, object> prm)
+    {
+        var s = Session.GetSession();
+        Part p = RequireWorkPart();
+        string path = Str(prm, "part_path", "");
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            throw new FileNotFoundException("Component .prt file not found: " + path);
+
+        var mark = s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Add Component");
+        double[] pos = Vec3(prm, "position", 0, 0, 0);
+        Matrix3x3 orient = ParseOrientation(prm);
+        string compName = Str(prm, "component_name", Path.GetFileNameWithoutExtension(path));
+        string refSet = Str(prm, "reference_set", "Entire Part");
+
+        PartLoadStatus ls;
+        Component comp = p.ComponentAssembly.AddComponent(
+            path, refSet, compName,
+            new Point3d(pos[0], pos[1], pos[2]),
+            orient, -1, out ls);
+        if (ls != null) ls.Dispose();
+
+        bool fixedApplied = false;
+        if (Bool(prm, "fix", false))
+        {
+            var posr = p.ComponentAssembly.Positioner;
+            posr.BeginAssemblyConstraints();
+            var net = posr.EstablishNetwork();
+            ComponentConstraint cc = (ComponentConstraint)posr.CreateConstraint(true);
+            cc.ConstraintType = Constraint.Type.Fix;
+            cc.CreateConstraintReference(comp, comp, false, false, false);
+            net.Solve();
+            net.ApplyToModel();
+            posr.ClearNetwork();
+            posr.EndAssemblyConstraints();
+            s.UpdateManager.DoUpdate(mark);
+            fixedApplied = true;
+        }
+
+        FitViewSafe(p);
+        return Ok(new Dictionary<string, object> {
+            { "name", comp.Name },
+            { "display_name", comp.DisplayName },
+            { "position", pos },
+            { "fixed", fixedApplied }
+        });
+    }
+
+    private static Dictionary<string, object> CmdAssemblyMoveComponent(Dictionary<string, object> prm)
+    {
+        var s = Session.GetSession();
+        Part p = RequireWorkPart();
+        var mark = s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Move Component");
+
+        var targets = new List<Component>();
+        if (prm.ContainsKey("component_names") && prm["component_names"] is IEnumerable && !(prm["component_names"] is string))
+        {
+            foreach (var item in (IEnumerable)prm["component_names"])
+                targets.Add(FindComponentByName(p, Convert.ToString(item)));
+        }
+        string single = Str(prm, "component_name", "");
+        if (!string.IsNullOrEmpty(single))
+            targets.Add(FindComponentByName(p, single));
+        if (targets.Count == 0)
+            throw new ArgumentException("Specify 'component_name' or 'component_names'.");
+
+        // NXOpen.Matrix3x3 uses row-vector convention: MoveComponent applies p' = R_nx^T * p + trans.
+        // So to apply right-handed column-vector rotation R around axis_origin:
+        //   p' = ao + R * (p - ao) = R * p + (ao - R * ao)
+        // We pass R_nx = Transpose(R) and trans = ao - R * ao + extraDelta!
+        Matrix3x3 rotMatNx = new Matrix3x3 { Xx = 1, Yy = 1, Zz = 1 };
+        bool hasAxisRot = prm.ContainsKey("angle_deg") && prm["angle_deg"] != null;
+        double[] ao = Vec3(prm, "axis_origin", 0, 0, 0);
+        double[] extraDelta = (prm.ContainsKey("delta") && prm["delta"] != null)
+            ? Vec3(prm, "delta", 0, 0, 0)
+            : new double[] { 0, 0, 0 };
+
+        Vector3d trans = new Vector3d(extraDelta[0], extraDelta[1], extraDelta[2]);
+        if (hasAxisRot)
+        {
+            double[] ad = Vec3(prm, "axis_direction", 0, 0, 1);
+            double ang = Dbl(prm, "angle_deg", 0.0);
+            Matrix3x3 rCol = AxisAngleMatrix(new Vector3d(ad[0], ad[1], ad[2]), ang);
+            // Transpose for NX row-vector MoveComponent convention
+            rotMatNx = new Matrix3x3 {
+                Xx = rCol.Xx, Xy = rCol.Yx, Xz = rCol.Zx,
+                Yx = rCol.Xy, Yy = rCol.Yy, Yz = rCol.Zy,
+                Zx = rCol.Xz, Zy = rCol.Yz, Zz = rCol.Zz
+            };
+            double rox = rCol.Xx * ao[0] + rCol.Xy * ao[1] + rCol.Xz * ao[2];
+            double roy = rCol.Yx * ao[0] + rCol.Yy * ao[1] + rCol.Yz * ao[2];
+            double roz = rCol.Zx * ao[0] + rCol.Zy * ao[1] + rCol.Zz * ao[2];
+            trans = new Vector3d(
+                ao[0] - rox + extraDelta[0],
+                ao[1] - roy + extraDelta[1],
+                ao[2] - roz + extraDelta[2]);
+        }
+        else if (prm.ContainsKey("rotation_deg") && prm["rotation_deg"] != null)
+        {
+            double[] r = Vec3(prm, "rotation_deg", 0, 0, 0);
+            Matrix3x3 rCol = EulerZyxMatrix(r[0], r[1], r[2]);
+            rotMatNx = new Matrix3x3 {
+                Xx = rCol.Xx, Xy = rCol.Yx, Xz = rCol.Zx,
+                Yx = rCol.Xy, Yy = rCol.Yy, Yz = rCol.Zy,
+                Zx = rCol.Xz, Zy = rCol.Yz, Zz = rCol.Zz
+            };
+        }
+
+        var movedNames = new List<string>();
+        foreach (Component c in targets)
+        {
+            p.ComponentAssembly.MoveComponent(c, trans, rotMatNx);
+            movedNames.Add(c.DisplayName);
+        }
+
+        s.UpdateManager.DoUpdate(mark);
+        FitViewSafe(p);
+        return Ok(new Dictionary<string, object> {
+            { "moved", movedNames },
+            { "translation", new double[] { Math.Round(trans.X, 4), Math.Round(trans.Y, 4), Math.Round(trans.Z, 4) } }
+        });
+    }
+
+    private static NXObject ResolveConstraintGeom(Component comp, Dictionary<string, object> prm, string faceKey, string bodyKey)
+    {
+        if (!prm.ContainsKey(faceKey) || prm[faceKey] == null)
+            return comp;
+        Part proto = comp.Prototype as Part;
+        if (proto == null)
+            throw new InvalidOperationException("Component prototype is not loaded: " + comp.DisplayName);
+        Body b = GetBodyByIndex(proto, Int(prm, bodyKey, 0));
+        Face[] faces = b.GetFaces();
+        int fIdx = Int(prm, faceKey, 0);
+        if (fIdx < 0 || fIdx >= faces.Length)
+            throw new ArgumentOutOfRangeException(faceKey, "Face index " + fIdx + " out of range on " + comp.DisplayName);
+        NXObject occ = comp.FindOccurrence(faces[fIdx]);
+        return occ ?? (NXObject)faces[fIdx];
+    }
+
+    private static Dictionary<string, object> CmdAssemblyConstrain(Dictionary<string, object> prm)
+    {
+        var s = Session.GetSession();
+        Part p = RequireWorkPart();
+        var mark = s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Assembly Constrain");
+
+        string ctypeStr = Str(prm, "constraint_type", "fix").ToLowerInvariant();
+        Component c1 = FindComponentByName(p, Str(prm, "component1", ""));
+
+        var posr = p.ComponentAssembly.Positioner;
+        posr.BeginAssemblyConstraints();
+        try
+        {
+            var net = posr.EstablishNetwork();
+            ComponentConstraint cc = (ComponentConstraint)posr.CreateConstraint(true);
+
+            Constraint.Type ctype = Constraint.Type.Fix;
+            Constraint.Alignment align = Constraint.Alignment.InferAlign;
+            switch (ctypeStr)
+            {
+                case "fix":           ctype = Constraint.Type.Fix; break;
+                case "touch":         ctype = Constraint.Type.Touch; align = Constraint.Alignment.ContraAlign; break;
+                case "align":         ctype = Constraint.Type.Touch; align = Constraint.Alignment.CoAlign; break;
+                case "concentric":    ctype = Constraint.Type.Concentric; break;
+                case "distance":      ctype = Constraint.Type.Distance; break;
+                case "parallel":      ctype = Constraint.Type.Parallel; break;
+                case "perpendicular": ctype = Constraint.Type.Perpendicular; break;
+                case "angle":         ctype = Constraint.Type.Angle; break;
+                case "bond":          ctype = Constraint.Type.Bond; break;
+                case "align_lock":    ctype = Constraint.Type.AlignLock; break;
+                case "hinge":         ctype = Constraint.Type.Hinge; break;
+                default: throw new ArgumentException("Unsupported constraint_type: " + ctypeStr);
+            }
+
+            string alignOverride = Str(prm, "alignment", "").ToLowerInvariant();
+            if (alignOverride == "co_align") align = Constraint.Alignment.CoAlign;
+            else if (alignOverride == "contra_align") align = Constraint.Alignment.ContraAlign;
+            else if (alignOverride == "infer") align = Constraint.Alignment.InferAlign;
+
+            cc.ConstraintType = ctype;
+            if (ctype != Constraint.Type.Fix && ctype != Constraint.Type.Bond)
+                cc.ConstraintAlignment = align;
+
+            if (ctype == Constraint.Type.Fix)
+            {
+                cc.CreateConstraintReference(c1, c1, false, false, false);
+            }
+            else
+            {
+                Component c2 = FindComponentByName(p, Str(prm, "component2", ""));
+                if (ctype == Constraint.Type.Bond)
+                {
+                    cc.CreateConstraintReference(c1, c1, false, false, false);
+                    cc.CreateConstraintReference(c2, c2, false, false, false);
+                }
+                else
+                {
+                    bool axis1 = Bool(prm, "uses_axis1", ctype == Constraint.Type.Concentric || ctype == Constraint.Type.AlignLock);
+                    bool axis2 = Bool(prm, "uses_axis2", ctype == Constraint.Type.Concentric || ctype == Constraint.Type.AlignLock);
+                    NXObject g1 = ResolveConstraintGeom(c1, prm, "face_index1", "body_index1");
+                    NXObject g2 = ResolveConstraintGeom(c2, prm, "face_index2", "body_index2");
+                    cc.CreateConstraintReference(c1, g1, axis1, false, false);
+                    cc.CreateConstraintReference(c2, g2, axis2, false, false);
+                }
+
+                if ((ctype == Constraint.Type.Distance || ctype == Constraint.Type.Angle) && prm.ContainsKey("value") && prm["value"] != null)
+                {
+                    cc.SetExpression(ExprStr(prm, "value", "0"));
+                }
+            }
+
+            net.Solve();
+            net.ApplyToModel();
+            string status = cc.GetConstraintStatus().ToString();
+            posr.ClearNetwork();
+            posr.EndAssemblyConstraints();
+            s.UpdateManager.DoUpdate(mark);
+            FitViewSafe(p);
+
+            return Ok(new Dictionary<string, object> {
+                { "constraint_name", cc.Name },
+                { "constraint_type", ctype.ToString() },
+                { "status", status }
+            });
+        }
+        catch
+        {
+            try { posr.ClearNetwork(); posr.EndAssemblyConstraints(); } catch { }
+            throw;
+        }
+    }
+
+    private static Dictionary<string, object> CmdAssemblyManage(Dictionary<string, object> prm)
+    {
+        var s = Session.GetSession();
+        var uf = UFSession.GetUFSession();
+        Part p = RequireWorkPart();
+        string op = Str(prm, "operation", "").ToLowerInvariant();
+        string compName = Str(prm, "component_name", "");
+
+        if (op == "set_work_component")
+        {
+            PartLoadStatus ls;
+            if (string.IsNullOrEmpty(compName))
+                s.Parts.SetWorkComponent(null, out ls);
+            else
+                s.Parts.SetWorkComponent(FindComponentByName(p, compName), out ls);
+            if (ls != null) ls.Dispose();
+            return Ok(new Dictionary<string, object> {
+                { "operation", op },
+                { "work_part", s.Parts.Work != null ? s.Parts.Work.FullPath : null }
+            });
+        }
+
+        if (op == "check_interference")
+        {
+            if (p.ComponentAssembly == null || p.ComponentAssembly.RootComponent == null)
+                return Ok(new Dictionary<string, object> { { "interferences", new List<object>() } });
+
+            Component[] comps = p.ComponentAssembly.RootComponent.GetChildren();
+            var bodyTags = new List<KeyValuePair<string, Tag>>();
+            foreach (Component c in comps)
+            {
+                if (c.IsSuppressed) continue;
+                Part proto = c.Prototype as Part;
+                if (proto == null) continue;
+                foreach (Body b in GetSolidBodies(proto))
+                {
+                    NXObject occ = c.FindOccurrence(b);
+                    if (occ != null) bodyTags.Add(new KeyValuePair<string, Tag>(c.DisplayName, occ.Tag));
+                }
+            }
+
+            var hits = new List<Dictionary<string, object>>();
+            for (int i = 0; i < bodyTags.Count; i++)
+            {
+                for (int j = i + 1; j < bodyTags.Count; j++)
+                {
+                    if (bodyTags[i].Key == bodyTags[j].Key) continue;
+                    int[] res = new int[1];
+                    uf.Modl.CheckInterference(bodyTags[i].Value, 1, new Tag[] { bodyTags[j].Value }, res);
+                    // 1 = interfere, 2 = do not interfere, 3 = touch
+                    if (res[0] == 1)
+                    {
+                        hits.Add(new Dictionary<string, object> {
+                            { "component_a", bodyTags[i].Key },
+                            { "component_b", bodyTags[j].Key },
+                            { "result", "interference" }
+                        });
+                    }
+                }
+            }
+            return Ok(new Dictionary<string, object> {
+                { "checked_bodies", bodyTags.Count },
+                { "interference_count", hits.Count },
+                { "interferences", hits }
+            });
+        }
+
+        var mark = s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Assembly Manage: " + op);
+        Component target = FindComponentByName(p, compName);
+        if (op == "suppress")
+        {
+            target.Suppress();
+        }
+        else if (op == "unsuppress")
+        {
+            target.Unsuppress();
+        }
+        else if (op == "delete")
+        {
+            p.ComponentAssembly.RemoveComponent(target);
+        }
+        else if (op == "rename")
+        {
+            string newName = Str(prm, "new_name", "");
+            if (string.IsNullOrEmpty(newName)) throw new ArgumentException("'new_name' required for rename.");
+            target.SetName(newName);
+        }
+        else
+        {
+            throw new ArgumentException("Unsupported operation: " + op + " (use suppress, unsuppress, delete, rename, set_work_component, check_interference).");
+        }
+
+        s.UpdateManager.DoUpdate(mark);
+        FitViewSafe(p);
+        return Ok(new Dictionary<string, object> {
+            { "operation", op },
+            { "component", compName }
+        });
     }
 }

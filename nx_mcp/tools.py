@@ -535,6 +535,100 @@ TOOLS = [
             "additionalProperties": False,
         },
     },
+
+    # --- H. Native NX 11.0 Assembly Management, Constraints & Kinematics ---
+    {
+        "name": "nx_assembly_list",
+        "description": "Inspect the full assembly tree (components, paths, positions, orientation matrices) and all assembly constraints with solver status.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "nx_assembly_add_component",
+        "description": "Add a .prt file as a component in the active NX assembly at position [x,y,z] and orientation (rotation_deg or matrix_3x3), optionally applying a Fix constraint.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "part_path": {"type": "string", "description": "Full path to component .prt file."},
+                "component_name": {"type": "string", "description": "Unique name for this component instance."},
+                "position": _vec3("Placement origin [x, y, z].", [0, 0, 0]),
+                "rotation_deg": _vec3("Euler ZYX rotation [rx, ry, rz] in degrees.", [0, 0, 0]),
+                "matrix_3x3": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 9,
+                    "maxItems": 9,
+                    "description": "Optional exact 3x3 orientation matrix [Xx,Xy,Xz,Yx,Yy,Yz,Zx,Zy,Zz] (overrides rotation_deg).",
+                },
+                "reference_set": {"type": "string", "default": "Entire Part"},
+                "fix": {"type": "boolean", "default": False, "description": "Lock component with a native NX Fix assembly constraint."},
+            },
+            "required": ["part_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nx_assembly_move_component",
+        "description": "Move or rotate one or more assembly components (supports translation delta or exact 3D joint rotation around axis_origin + axis_direction by angle_deg).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "component_name": {"type": "string", "description": "Single component name to move."},
+                "component_names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Multiple components to move/rotate together (e.g. kinematic robot link chain).",
+                },
+                "delta": _vec3("Translation vector [dx, dy, dz]."),
+                "axis_origin": _vec3("Joint rotation axis origin [x, y, z]."),
+                "axis_direction": _vec3("Joint rotation axis direction [dx, dy, dz]."),
+                "angle_deg": {"type": "number", "description": "Rotation angle in degrees around axis."},
+                "rotation_deg": _vec3("Euler ZYX rotation [rx, ry, rz] around world origin."),
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nx_assembly_constrain",
+        "description": "Create a native NX 11.0 Assembly Constraint (fix, touch, align, concentric, distance, parallel, perpendicular, angle, bond, align_lock, hinge) and solve.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "constraint_type": {
+                    "type": "string",
+                    "enum": ["fix", "touch", "align", "concentric", "distance", "parallel", "perpendicular", "angle", "bond", "align_lock", "hinge"],
+                },
+                "component1": {"type": "string", "description": "First component name."},
+                "component2": {"type": "string", "description": "Second component name (required except for 'fix')."},
+                "face_index1": {"type": "integer", "description": "Face index on component1 body."},
+                "face_index2": {"type": "integer", "description": "Face index on component2 body."},
+                "body_index1": {"type": "integer", "default": 0},
+                "body_index2": {"type": "integer", "default": 0},
+                "uses_axis1": {"type": "boolean", "description": "Use cylinder/cone axis of face1."},
+                "uses_axis2": {"type": "boolean", "description": "Use cylinder/cone axis of face2."},
+                "alignment": {"type": "string", "enum": ["infer", "co_align", "contra_align"]},
+                "value": _num_or_expr("Distance (mm) or angle (deg) for distance/angle constraints."),
+            },
+            "required": ["constraint_type", "component1"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nx_assembly_manage",
+        "description": "Suppress, unsuppress, delete, rename a component, switch work component (in-context editing), or run pairwise solid interference detection across the assembly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["suppress", "unsuppress", "delete", "rename", "set_work_component", "check_interference"],
+                },
+                "component_name": {"type": "string", "description": "Target component name (empty resets to top assembly for set_work_component)."},
+                "new_name": {"type": "string", "description": "New name when operation='rename'."},
+            },
+            "required": ["operation"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -569,6 +663,11 @@ _ACTION_MAP = {
     "nx_export": "export",
     "nx_import": "import",
     "nx_run_nxopen_python": "run_nxopen_python",
+    "nx_assembly_list": "assembly_list",
+    "nx_assembly_add_component": "assembly_add",
+    "nx_assembly_move_component": "assembly_move",
+    "nx_assembly_constrain": "assembly_constrain",
+    "nx_assembly_manage": "assembly_manage",
 }
 
 
