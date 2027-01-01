@@ -1,10 +1,9 @@
-"""Pure-stdlib Model Context Protocol (MCP) JSON-RPC 2.0 server.
+"""Pure-stdlib Model Context Protocol (MCP) JSON-RPC 2.0 server for NX 2412/2414 & Teamcenter.
 
-Supports both:
-  1. stdio transport (Claude Desktop, LM Studio, Cursor, Antigravity, Open-WebUI mcpo, etc.)
-  2. Streamable HTTP / JSON-RPC + OpenAI tool-schema endpoint (for local LLMs & custom scripts)
-
-Zero third-party dependencies — Python standard library only.
+Supports:
+  1. stdio transport (LM Studio, Claude Desktop, Cursor, Antigravity, mcpo, Cline, etc.)
+  2. Streamable HTTP / JSON-RPC + OpenAI tool-schema endpoint (Ollama, Open-WebUI, LAN GPU servers)
+  3. Local-LLM tool profile filtering (full / core / modeling / teamcenter)
 """
 
 import json
@@ -13,9 +12,9 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __server_name__, __version__, resources
+from . import __server_name__, __version__, config, resources
 from .client import NxBridgeClient, NxBridgeError
-from .tools import TOOLS, dispatch_tool, export_openai_tools
+from .tools import dispatch_tool, export_openai_tools, get_tools_for_profile
 
 
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
@@ -29,12 +28,13 @@ def _log(msg):
 class McpServer:
     """Core MCP JSON-RPC 2.0 dispatcher shared across stdio and HTTP transports."""
 
-    def __init__(self, client=None):
+    def __init__(self, client=None, profile=None):
         self.client = client or NxBridgeClient()
+        self.profile = (profile or config.get_tool_profile()).lower()
+        self.tools = get_tools_for_profile(self.profile)
         self._lock = threading.Lock()
 
     def handle_message(self, msg):
-        """Process a single JSON-RPC 2.0 message dict; returns response dict or None (for notifications)."""
         if not isinstance(msg, dict):
             return self._error(None, -32600, "Invalid Request: expected JSON object.")
 
@@ -42,7 +42,6 @@ class McpServer:
         req_id = msg.get("id")
         params = msg.get("params") or {}
 
-        # Notifications have no 'id'
         if req_id is None and method in (
             "notifications/initialized",
             "notifications/cancelled",
@@ -68,11 +67,12 @@ class McpServer:
                             "version": __version__,
                         },
                         "instructions": (
-                            "Siemens NX 11.0 CAD MCP Server. Units default to millimeters (mm). "
-                            "Call nx_status or nx_launch if NX 11.0 is not yet open, then create or open a .prt "
-                            "file before modeling. Use nx_inspect_part and nx_inspect_body_topology to inspect "
-                            "body/face/edge indices before applying blends, chamfers, or shells."
-                        ),
+                            "Siemens NX 2412/2414 & Teamcenter CAD MCP Server (profile=%s, %d tools). "
+                            "Units default to millimeters (mm). Call nx_status or nx_tc_status first to check "
+                            "whether NX is in Native or Teamcenter Managed Mode. In Teamcenter mode, open items "
+                            "using @DB/ItemID/Rev (or item_id + revision) and create parts via nx_tc_create_item. "
+                            "Never bypass Teamcenter locks; report read-only/released status to the user."
+                        ) % (self.profile, len(self.tools)),
                     },
                 )
 
@@ -80,7 +80,7 @@ class McpServer:
                 return self._ok(req_id, {})
 
             if method == "tools/list":
-                return self._ok(req_id, {"tools": TOOLS})
+                return self._ok(req_id, {"tools": self.tools})
 
             if method == "tools/call":
                 name = params.get("name", "")
@@ -98,7 +98,6 @@ class McpServer:
                         res = {"ok": False, "error": str(exc), "type": type(exc).__name__}
                         is_err = True
 
-                # Compact JSON keeps token usage minimal for local models
                 text = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
                 return self._ok(
                     req_id,
@@ -146,9 +145,7 @@ class McpServer:
 
 
 def run_stdio(server=None):
-    """Run MCP server over stdin/stdout (newline-delimited JSON-RPC 2.0)."""
     srv = server or McpServer()
-    # Ensure binary-clean UTF-8 on Windows stdio
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
 
@@ -168,7 +165,6 @@ def run_stdio(server=None):
             stdout.flush()
             continue
 
-        # Support JSON-RPC batch arrays as well as single objects
         if isinstance(payload, list):
             responses = []
             for item in payload:
@@ -186,7 +182,6 @@ def run_stdio(server=None):
 
 
 def run_http(host="127.0.0.1", port=8765, server=None):
-    """Run Streamable HTTP MCP server + helper REST endpoints for local LLMs."""
     srv = server or McpServer()
 
     class Handler(BaseHTTPRequestHandler):
@@ -221,8 +216,10 @@ def run_http(host="127.0.0.1", port=8765, server=None):
                     {
                         "server": __server_name__,
                         "version": __version__,
+                        "profile": srv.profile,
+                        "transport": srv.client.active_transport(),
                         "nx_connected": srv.client.is_alive(timeout=1.0),
-                        "tools_count": len(TOOLS),
+                        "tools_count": len(srv.tools),
                         "endpoints": {
                             "mcp_jsonrpc": "POST /mcp",
                             "openai_tools": "GET /tools",
@@ -231,7 +228,7 @@ def run_http(host="127.0.0.1", port=8765, server=None):
                     },
                 )
             elif self.path == "/tools":
-                self._send_json(200, {"tools": export_openai_tools()})
+                self._send_json(200, {"tools": export_openai_tools(profile=srv.profile)})
             else:
                 self._send_json(404, {"error": "Not found"})
 
@@ -260,7 +257,10 @@ def run_http(host="127.0.0.1", port=8765, server=None):
                     self._send_json(200, resp)
 
     httpd = ThreadingHTTPServer((host, port), Handler)
-    _log("HTTP MCP server listening on http://%s:%d/mcp (health: /health, OpenAI tools: /tools)" % (host, port))
+    _log(
+        "HTTP MCP server (%s, profile=%s, %d tools) listening on http://%s:%d/mcp"
+        % (__version__, srv.profile, len(srv.tools), host, port)
+    )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

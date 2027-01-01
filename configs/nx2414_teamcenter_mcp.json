@@ -1,0 +1,37 @@
+{
+  "mcpServers": {
+    "nx2414-teamcenter": {
+      "command": "python",
+      "args": [
+        "C:\\Users\\Cinab\\Desktop\\Projeler\\nx_mcp\\server.py",
+        "--profile",
+        "teamcenter",
+        "--transport",
+        "auto",
+        "--no-auto-launch"
+      ],
+      "env": {
+        "NX_MCP_PORT": "19876",
+        "NX_MCP_TRANSPORT": "auto",
+        "NX_MCP_PROFILE": "teamcenter",
+        "NX_MCP_AUTO_LAUNCH": "0"
+      }
+    },
+    "nx2414-teamcenter-firewall-file-ipc": {
+      "command": "python",
+      "args": [
+        "C:\\Users\\Cinab\\Desktop\\Projeler\\nx_mcp\\server.py",
+        "--profile",
+        "teamcenter",
+        "--transport",
+        "file_ipc",
+        "--no-auto-launch"
+      ],
+      "env": {
+        "NX_MCP_TRANSPORT": "file_ipc",
+        "NX_MCP_PROFILE": "teamcenter",
+        "NX_MCP_AUTO_LAUNCH": "0"
+      }
+    }
+  }
+}

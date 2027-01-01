@@ -1,21 +1,33 @@
 // =============================================================================
-// Siemens NX 11.0 Native Live UI-Thread TCP JSON-RPC Bridge for nx_mcp
-// Compiled via Windows built-in 64-bit csc.exe against NX 11.0 managed DLLs.
-// Executes all NXOpen / UF operations safely on NX 11.0's main UI thread.
+// Siemens NX (11.0 / 2412 / 2414) Native Live UI-Thread Bridge for nx_mcp
+// Dual-runtime C# source:
+//   - .NET 8 (net8.0-windows) for NX 2412 / 2414 (NXBIN\managed_core) via dotnet build
+//   - .NET Framework 4.x for NX 11.0 - 2312 (NXBIN\managed) via csc.exe
+// Dual-transport:
+//   - Loopback TCP JSON-RPC (127.0.0.1:19876, gracefully disabled if firewall blocks)
+//   - Zero-socket atomic File-IPC mailbox (%LOCALAPPDATA%\nx_mcp_ipc)
+// Full Teamcenter Managed Mode awareness via NXOpen.PDM & NXOpen.UF.
+// Executes all NXOpen / UF operations safely on NX's main UI thread.
 // =============================================================================
 
 using System;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using System.Collections;
 using System.Collections.Generic;
+#if NET8_0_OR_GREATER
+using System.Text.Json;
+#else
 using System.Web.Script.Serialization;
+#endif
 using NXOpen;
 using NXOpen.UF;
+using NXOpen.PDM;
 using NXOpen.Features;
 using NXOpen.GeometricUtilities;
 using NXOpen.Assemblies;
@@ -27,14 +39,118 @@ public class NxMcpBridge
     private static Control _uiMarshaler;
     private static TcpListener _listener;
     private static Thread _serverThread;
+    private static Thread _ipcThread;
     private static volatile bool _running = false;
+    private static volatile bool _tcpActive = false;
     private static int _port = 19876;
+    private static string _ipcDir = "";
     private static int _uiThreadId = 0;
     private static int _commandsExecuted = 0;
     private static DateTime _startedUtc = DateTime.UtcNow;
+    private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
     // -------------------------------------------------------------------------
-    // NX 11.0 Startup & Lifecycle Hooks
+    // Dual-Runtime JSON Codec (.NET 8 System.Text.Json / .NET 4.x JavaScriptSerializer)
+    // -------------------------------------------------------------------------
+    private static class JsonCodec
+    {
+#if NET8_0_OR_GREATER
+        private static readonly JsonSerializerOptions WriteOpts = new JsonSerializerOptions
+        {
+            WriteIndented = false
+        };
+
+        public static string Serialize(object obj)
+        {
+            return JsonSerializer.Serialize(obj, WriteOpts);
+        }
+
+        public static Dictionary<string, object> DeserializeDict(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+                return new Dictionary<string, object>();
+            using (JsonDocument doc = JsonDocument.Parse(json))
+            {
+                object converted = ConvertElement(doc.RootElement);
+                return converted as Dictionary<string, object> ?? new Dictionary<string, object>();
+            }
+        }
+
+        private static object ConvertElement(JsonElement el)
+        {
+            switch (el.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    var d = new Dictionary<string, object>();
+                    foreach (JsonProperty prop in el.EnumerateObject())
+                        d[prop.Name] = ConvertElement(prop.Value);
+                    return d;
+                case JsonValueKind.Array:
+                    var list = new List<object>();
+                    foreach (JsonElement item in el.EnumerateArray())
+                        list.Add(ConvertElement(item));
+                    return list;
+                case JsonValueKind.String:
+                    return el.GetString();
+                case JsonValueKind.Number:
+                    long lval;
+                    if (el.TryGetInt64(out lval)) return lval;
+                    return el.GetDouble();
+                case JsonValueKind.True:
+                    return true;
+                case JsonValueKind.False:
+                    return false;
+                default:
+                    return null;
+            }
+        }
+#else
+        private static JavaScriptSerializer CreateSer()
+        {
+            var ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 64 * 1024 * 1024;
+            return ser;
+        }
+
+        public static string Serialize(object obj)
+        {
+            return CreateSer().Serialize(obj);
+        }
+
+        public static Dictionary<string, object> DeserializeDict(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+                return new Dictionary<string, object>();
+            return CreateSer().Deserialize<Dictionary<string, object>>(json) ?? new Dictionary<string, object>();
+        }
+#endif
+    }
+
+    private static string ResolveIpcDir()
+    {
+        string env = Environment.GetEnvironmentVariable("NX_MCP_IPC_DIR");
+        if (!string.IsNullOrEmpty(env)) return env;
+        string baseDir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (string.IsNullOrEmpty(baseDir)) baseDir = Path.GetTempPath();
+        return Path.Combine(baseDir, "nx_mcp_ipc");
+    }
+
+    private static bool IsTeamcenterManaged()
+    {
+        try
+        {
+            bool active = false;
+            UFSession.GetUFSession().UF.IsUgmanagerActive(out active);
+            return active;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // NX Startup & Lifecycle Hooks
     // -------------------------------------------------------------------------
     public static int Startup()
     {
@@ -45,6 +161,7 @@ public class NxMcpBridge
             if (!string.IsNullOrEmpty(portEnv) && int.TryParse(portEnv, out parsed) && parsed > 0 && parsed < 65536)
                 _port = parsed;
 
+            _ipcDir = ResolveIpcDir();
             _uiThreadId = Thread.CurrentThread.ManagedThreadId;
             _uiMarshaler = new Control();
             IntPtr h = _uiMarshaler.Handle; // Create HWND on NX's main UI thread
@@ -57,15 +174,32 @@ public class NxMcpBridge
 
             _running = true;
             _startedUtc = DateTime.UtcNow;
-            _listener = new TcpListener(IPAddress.Loopback, _port);
-            _listener.Start();
 
-            _serverThread = new Thread(ServerLoop);
-            _serverThread.IsBackground = true;
-            _serverThread.Start();
+            // Start TCP listener (gracefully disabled if corporate firewall blocks localhost sockets)
+            try
+            {
+                _listener = new TcpListener(IPAddress.Loopback, _port);
+                _listener.Start();
+                _tcpActive = true;
+                _serverThread = new Thread(ServerLoop);
+                _serverThread.IsBackground = true;
+                _serverThread.Start();
+            }
+            catch (Exception tcpEx)
+            {
+                _tcpActive = false;
+                try { Session.GetSession().LogFile.WriteLine("[NX_MCP] TCP disabled (falling back to File-IPC): " + tcpEx.Message); } catch { }
+            }
+
+            // Always start zero-socket File-IPC mailbox thread
+            _ipcThread = new Thread(FileIpcLoop);
+            _ipcThread.IsBackground = true;
+            _ipcThread.Start();
 
             Session.GetSession().LogFile.WriteLine(
-                "[NX_MCP] Bridge listening on 127.0.0.1:" + _port + " (UI tid=" + _uiThreadId + ", hwnd=" + h.ToInt64() + ")");
+                "[NX_MCP] Bridge active (tcp=" + (_tcpActive ? ("127.0.0.1:" + _port) : "disabled") +
+                ", ipc=" + _ipcDir + ", tc=" + IsTeamcenterManaged() +
+                ", ui_tid=" + _uiThreadId + ", hwnd=" + h.ToInt64() + ")");
         }
         catch (Exception ex)
         {
@@ -82,16 +216,61 @@ public class NxMcpBridge
     public static void UnloadLibrary(string arg)
     {
         _running = false;
+        _tcpActive = false;
         try { if (_listener != null) _listener.Stop(); } catch { }
+        try
+        {
+            string hb = Path.Combine(_ipcDir, "bridge_heartbeat.json");
+            if (File.Exists(hb)) File.Delete(hb);
+        }
+        catch { }
     }
 
     private static MenuBarManager.CallbackStatus OnStatusMenuClick(MenuButtonEvent buttonEvent)
     {
         string msg = string.Format(
-            "NX 11.0 MCP Bridge is ACTIVE\n\nEndpoint: 127.0.0.1:{0}\nCommands executed: {1}\nUptime: {2:F0}s",
-            _port, _commandsExecuted, (DateTime.UtcNow - _startedUtc).TotalSeconds);
+            "NX MCP Bridge is ACTIVE\n\nTeamcenter: {0}\nTCP: {1}\nFile-IPC: {2}\nCommands executed: {3}\nUptime: {4:F0}s",
+            IsTeamcenterManaged() ? "MANAGED MODE" : "Native Mode",
+            _tcpActive ? ("127.0.0.1:" + _port) : "Disabled (File-IPC active)",
+            _ipcDir,
+            _commandsExecuted,
+            (DateTime.UtcNow - _startedUtc).TotalSeconds);
         UI.GetUI().NXMessageBox.Show("NX MCP Bridge", NXMessageBox.DialogType.Information, msg);
         return MenuBarManager.CallbackStatus.Continue;
+    }
+
+    private static string ExecuteOnUiThread(Dictionary<string, object> req)
+    {
+        string respJson = null;
+        _uiMarshaler.Invoke((MethodInvoker)delegate
+        {
+            try
+            {
+                _commandsExecuted++;
+                var result = Dispatch(req);
+                respJson = JsonCodec.Serialize(result);
+            }
+            catch (NXException nxex)
+            {
+                string hint = BuildTcHint(nxex.Message);
+                respJson = JsonCodec.Serialize(Err("NX Error [" + nxex.ErrorCode + "]: " + nxex.Message, "NXException", hint));
+            }
+            catch (Exception ex)
+            {
+                string hint = BuildTcHint(ex.Message);
+                respJson = JsonCodec.Serialize(Err(ex.Message, ex.GetType().Name, hint));
+            }
+        });
+        return respJson;
+    }
+
+    private static string BuildTcHint(string msg)
+    {
+        if (string.IsNullOrEmpty(msg)) return null;
+        string lower = msg.ToLowerInvariant();
+        if (lower.Contains("read only") || lower.Contains("read-only") || lower.Contains("released") || lower.Contains("check out") || lower.Contains("checked out"))
+            return "Part may be Read-Only or Released in Teamcenter. Ask user to check out or revise the item in Teamcenter.";
+        return null;
     }
 
     // -------------------------------------------------------------------------
@@ -99,10 +278,6 @@ public class NxMcpBridge
     // -------------------------------------------------------------------------
     private static void ServerLoop()
     {
-        var utf8NoBom = new UTF8Encoding(false);
-        var ser = new JavaScriptSerializer();
-        ser.MaxJsonLength = 64 * 1024 * 1024;
-
         while (_running)
         {
             try
@@ -111,8 +286,8 @@ public class NxMcpBridge
                 {
                     client.NoDelay = true;
                     using (var stream = client.GetStream())
-                    using (var reader = new StreamReader(stream, utf8NoBom))
-                    using (var writer = new StreamWriter(stream, utf8NoBom) { AutoFlush = true })
+                    using (var reader = new StreamReader(stream, Utf8NoBom))
+                    using (var writer = new StreamWriter(stream, Utf8NoBom) { AutoFlush = true })
                     {
                         string line = reader.ReadLine();
                         if (string.IsNullOrEmpty(line)) continue;
@@ -120,33 +295,15 @@ public class NxMcpBridge
                         Dictionary<string, object> req;
                         try
                         {
-                            req = ser.Deserialize<Dictionary<string, object>>(line);
+                            req = JsonCodec.DeserializeDict(line.TrimStart('\uFEFF'));
                         }
                         catch (Exception pex)
                         {
-                            writer.WriteLine(ser.Serialize(Err("Invalid JSON request: " + pex.Message)));
+                            writer.WriteLine(JsonCodec.Serialize(Err("Invalid JSON request: " + pex.Message)));
                             continue;
                         }
 
-                        string respJson = null;
-                        _uiMarshaler.Invoke((MethodInvoker)delegate
-                        {
-                            try
-                            {
-                                _commandsExecuted++;
-                                var result = Dispatch(req);
-                                respJson = ser.Serialize(result);
-                            }
-                            catch (NXException nxex)
-                            {
-                                respJson = ser.Serialize(Err("NX Error [" + nxex.ErrorCode + "]: " + nxex.Message));
-                            }
-                            catch (Exception ex)
-                            {
-                                respJson = ser.Serialize(Err(ex.Message, ex.GetType().Name));
-                            }
-                        });
-                        writer.WriteLine(respJson);
+                        writer.WriteLine(ExecuteOnUiThread(req));
                     }
                 }
             }
@@ -158,6 +315,85 @@ public class NxMcpBridge
             {
                 if (!_running) break;
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Socket File-IPC Mailbox Loop (Firewall-Proof Corporate Transport)
+    // -------------------------------------------------------------------------
+    private static void FileIpcLoop()
+    {
+        string reqDir = Path.Combine(_ipcDir, "requests");
+        string resDir = Path.Combine(_ipcDir, "responses");
+        string hbPath = Path.Combine(_ipcDir, "bridge_heartbeat.json");
+        string stopPath = Path.Combine(_ipcDir, "STOP");
+
+        try
+        {
+            Directory.CreateDirectory(reqDir);
+            Directory.CreateDirectory(resDir);
+            if (File.Exists(stopPath)) File.Delete(stopPath);
+        }
+        catch { return; }
+
+        DateTime lastHb = DateTime.MinValue;
+        while (_running)
+        {
+            try
+            {
+                if (File.Exists(stopPath))
+                {
+                    try { File.Delete(stopPath); } catch { }
+                    UnloadLibrary("stop_file");
+                    break;
+                }
+
+                DateTime now = DateTime.UtcNow;
+                if ((now - lastHb).TotalSeconds >= 3.0)
+                {
+                    lastHb = now;
+                    try
+                    {
+                        double unixTs = (now - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                        var hb = new Dictionary<string, object> {
+                            { "ts", unixTs },
+                            { "pid", System.Diagnostics.Process.GetCurrentProcess().Id },
+                            { "tcp", _tcpActive }
+                        };
+                        string tmpHb = hbPath + ".tmp";
+                        File.WriteAllText(tmpHb, JsonCodec.Serialize(hb), Utf8NoBom);
+                        if (File.Exists(hbPath)) File.Delete(hbPath);
+                        File.Move(tmpHb, hbPath);
+                    }
+                    catch { }
+                }
+
+                string[] files = Directory.GetFiles(reqDir, "*.json");
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                foreach (string reqFile in files)
+                {
+                    if (!_running) break;
+                    try
+                    {
+                        string raw = File.ReadAllText(reqFile, Utf8NoBom).TrimStart('\uFEFF');
+                        try { File.Delete(reqFile); } catch { }
+
+                        Dictionary<string, object> env = JsonCodec.DeserializeDict(raw);
+                        string reqId = Str(env, "id", Path.GetFileNameWithoutExtension(reqFile));
+                        string respJson = ExecuteOnUiThread(env);
+
+                        string tmpRes = Path.Combine(resDir, reqId + ".tmp");
+                        string finalRes = Path.Combine(resDir, reqId + ".json");
+                        File.WriteAllText(tmpRes, respJson, Utf8NoBom);
+                        if (File.Exists(finalRes)) File.Delete(finalRes);
+                        File.Move(tmpRes, finalRes);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            Thread.Sleep(20);
         }
     }
 
@@ -206,6 +442,10 @@ public class NxMcpBridge
             case "assembly_move":       return CmdAssemblyMoveComponent(p);
             case "assembly_constrain":  return CmdAssemblyConstrain(p);
             case "assembly_manage":     return CmdAssemblyManage(p);
+            case "tc_status":           return CmdTcStatus();
+            case "tc_search":           return CmdTcSearch(p);
+            case "tc_create_item":      return CmdTcCreateItem(p);
+            case "shutdown_bridge":     return CmdShutdownBridge();
             default:
                 return Err("Unknown bridge action: " + action);
         }
@@ -221,10 +461,11 @@ public class NxMcpBridge
         return d;
     }
 
-    private static Dictionary<string, object> Err(string message, string kind = null)
+    private static Dictionary<string, object> Err(string message, string kind = null, string hint = null)
     {
         var d = new Dictionary<string, object> { { "ok", false }, { "error", message } };
         if (!string.IsNullOrEmpty(kind)) d["error_type"] = kind;
+        if (!string.IsNullOrEmpty(hint)) d["hint"] = hint;
         return d;
     }
 
@@ -420,12 +661,30 @@ public class NxMcpBridge
         return (p.PartUnits == BasePart.Units.Millimeters) ? "mm" : "inch";
     }
 
+    private static Unit FindUnit(Part p, string preferred, string baseMeasure)
+    {
+        try
+        {
+            Unit u = (Unit)p.UnitCollection.FindObject(preferred);
+            if (u != null) return u;
+        }
+        catch { }
+        return p.UnitCollection.GetBase(baseMeasure);
+    }
+
     // -------------------------------------------------------------------------
-    // A. Session & Part Lifecycle
+    // A. Session, Teamcenter & Part Lifecycle
     // -------------------------------------------------------------------------
+    private static Dictionary<string, object> CmdShutdownBridge()
+    {
+        UnloadLibrary("rpc_shutdown");
+        return Ok(new Dictionary<string, object> { { "message", "C# NX bridge stopping cleanly." } });
+    }
+
     private static Dictionary<string, object> CmdStatus()
     {
         var s = Session.GetSession();
+        bool tc = IsTeamcenterManaged();
         var openParts = new List<Dictionary<string, object>>();
         foreach (BasePart bp in s.Parts)
         {
@@ -437,8 +696,17 @@ public class NxMcpBridge
             openParts.Add(info);
         }
         return Ok(new Dictionary<string, object> {
-            { "nx_version", s.GetEnvironmentVariableValue("UGII_FULL_VERSION") ?? "11.0" },
+            { "bridge_kind", "dotnet_dll" },
+#if NET8_0_OR_GREATER
+            { "dotnet_runtime", "net8.0-windows" },
+#else
+            { "dotnet_runtime", "net4x" },
+#endif
+            { "nx_version", s.GetEnvironmentVariableValue("UGII_FULL_VERSION") ?? "NX" },
+            { "is_teamcenter_managed", tc },
+            { "tcp_active", _tcpActive },
             { "bridge_port", _port },
+            { "ipc_dir", _ipcDir },
             { "on_ui_thread", Thread.CurrentThread.ManagedThreadId == _uiThreadId },
             { "commands_executed", _commandsExecuted },
             { "uptime_sec", Math.Round((DateTime.UtcNow - _startedUtc).TotalSeconds, 1) },
@@ -448,12 +716,204 @@ public class NxMcpBridge
         });
     }
 
+    private static Dictionary<string, object> CmdTcStatus()
+    {
+        var s = Session.GetSession();
+        var uf = UFSession.GetUFSession();
+        bool tc = IsTeamcenterManaged();
+        var info = new Dictionary<string, object> {
+            { "is_teamcenter_managed", tc },
+            { "nx_version", s.GetEnvironmentVariableValue("UGII_FULL_VERSION") ?? "NX" }
+        };
+
+        Part p = s.Parts.Work;
+        if (p != null)
+        {
+            info["work_part_name"] = p.Name;
+            info["work_part_path"] = p.FullPath;
+            info["is_read_only"] = p.IsReadOnly;
+
+            var tcAttrs = new Dictionary<string, string>();
+            string[] attrNames = new string[] { "DB_PART_NO", "DB_PART_REV", "DB_PART_NAME", "DB_PART_TYPE", "DB_SEED_PART_USED" };
+            foreach (string attr in attrNames)
+            {
+                try
+                {
+                    if (p.HasUserAttribute(attr, NXObject.AttributeType.String, -1))
+                        tcAttrs[attr] = p.GetUserAttributeAsString(attr, NXObject.AttributeType.String, -1);
+                }
+                catch { }
+            }
+            info["tc_attributes"] = tcAttrs;
+
+            if (tc)
+            {
+                try
+                {
+                    string itemId, revId, ptype, pname;
+                    uf.Ugmgr.DecodePartFileName(p.FullPath, out itemId, out revId, out ptype, out pname);
+                    info["item_id"] = itemId;
+                    info["revision"] = revId;
+                    info["dataset_type"] = ptype;
+                    info["dataset_name"] = pname;
+                }
+                catch { }
+                try { info["has_pdm_part"] = (p.PDMPart != null); } catch { }
+            }
+        }
+        return Ok(info);
+    }
+
+    private static Dictionary<string, object> CmdTcSearch(Dictionary<string, object> prm)
+    {
+        var s = Session.GetSession();
+        var uf = UFSession.GetUFSession();
+        if (!IsTeamcenterManaged())
+        {
+            return Err(
+                "NX is running in Native (unmanaged) mode, not Teamcenter Managed Mode.",
+                null,
+                "Use nx_open_part with a local .prt path, or launch NX via Teamcenter.");
+        }
+
+        string itemId = Str(prm, "item_id", "").Trim();
+        if (string.IsNullOrEmpty(itemId))
+        {
+            var loaded = new List<Dictionary<string, object>>();
+            foreach (BasePart bp in s.Parts)
+            {
+                var entry = new Dictionary<string, object> {
+                    { "name", bp.Name },
+                    { "full_path", bp.FullPath }
+                };
+                try
+                {
+                    string iid, rid, ptype, pname;
+                    uf.Ugmgr.DecodePartFileName(bp.FullPath, out iid, out rid, out ptype, out pname);
+                    entry["item_id"] = iid;
+                    entry["revision"] = rid;
+                    entry["dataset_type"] = ptype;
+                }
+                catch { }
+                loaded.Add(entry);
+            }
+            return Ok(new Dictionary<string, object> {
+                { "mode", "loaded_tc_parts" },
+                { "count", loaded.Count },
+                { "parts", loaded }
+            });
+        }
+
+        Tag partTag;
+        uf.Ugmgr.AskPartTag(itemId, out partTag);
+        if (partTag == Tag.Null)
+            return Err("Teamcenter Item ID not found: " + itemId);
+
+        int revCount;
+        Tag[] revTags;
+        uf.Ugmgr.ListPartRevisions(partTag, out revCount, out revTags);
+        var revisions = new List<Dictionary<string, object>>();
+        for (int i = 0; i < revCount && revTags != null && i < revTags.Length; i++)
+        {
+            string revId;
+            uf.Ugmgr.AskPartRevisionId(revTags[i], out revId);
+            revisions.Add(new Dictionary<string, object> {
+                { "revision", revId },
+                { "spec", "@DB/" + itemId + "/" + revId }
+            });
+        }
+        return Ok(new Dictionary<string, object> {
+            { "item_id", itemId },
+            { "revision_count", revisions.Count },
+            { "revisions", revisions }
+        });
+    }
+
+    private static Dictionary<string, object> CmdTcCreateItem(Dictionary<string, object> prm)
+    {
+        var s = Session.GetSession();
+        if (!IsTeamcenterManaged())
+            return Err("NX is not in Teamcenter Managed Mode.", null, "Use nx_new_part(path=...) in Native mode.");
+
+        var pdm = s.PdmSession;
+        var fn = s.Parts.FileNew();
+        var op = pdm.CreateCreateOperationBuilder(PartOperationBuilder.OperationType.Create);
+        string unitStr = Str(prm, "units", "mm").ToLowerInvariant();
+        try
+        {
+            fn.SetPartOperationCreateBuilder(op);
+            op.SetOperationSubType(PartOperationCreateBuilder.OperationSubType.FromTemplate);
+            op.SetModelType("master");
+            op.SetItemType(Str(prm, "item_type", "Item"));
+            op.DefaultDestinationFolder = Str(prm, "folder", ":Newstuff");
+
+            string itemId = Str(prm, "item_id", "").Trim();
+            string rev = Str(prm, "revision", "").Trim();
+            string name = Str(prm, "name", "").Trim();
+            if (!string.IsNullOrEmpty(itemId) || !string.IsNullOrEmpty(rev) || !string.IsNullOrEmpty(name))
+            {
+                try
+                {
+                    LogicalObject[] objs;
+                    op.CreateLogicalObjects(out objs);
+                    if (objs != null)
+                    {
+                        foreach (LogicalObject lo in objs)
+                        {
+                            if (!string.IsNullOrEmpty(itemId))
+                                lo.SetUserAttribute("DB_PART_NO", -1, itemId, Update.Option.Later);
+                            if (!string.IsNullOrEmpty(rev))
+                                lo.SetUserAttribute("DB_PART_REV", -1, rev, Update.Option.Later);
+                            if (!string.IsNullOrEmpty(name))
+                                lo.SetUserAttribute("DB_PART_NAME", -1, name, Update.Option.Later);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string tmpl = Str(prm, "template", "").Trim();
+            fn.ApplicationName = Str(prm, "application", "ModelTemplate");
+            fn.Units = (unitStr == "in" || unitStr == "inch" || unitStr == "inches")
+                ? Part.Units.Inches : Part.Units.Millimeters;
+            if (!string.IsNullOrEmpty(tmpl))
+            {
+                fn.UseBlankTemplate = false;
+                fn.TemplateFileName = tmpl;
+            }
+            else
+            {
+                fn.UseBlankTemplate = true;
+                fn.TemplateFileName = "Blank";
+            }
+            fn.MakeDisplayedPart = true;
+            fn.Commit();
+        }
+        finally
+        {
+            fn.Destroy();
+            op.Destroy();
+        }
+
+        Part p = s.Parts.Work;
+        try { s.ApplicationSwitchImmediate("UG_APP_MODELING"); } catch { }
+        return Ok(new Dictionary<string, object> {
+            { "name", p != null ? p.Name : null },
+            { "full_path", p != null ? p.FullPath : null },
+            { "units", p != null ? UnitsName(p) : unitStr },
+            { "teamcenter_managed", true }
+        });
+    }
+
     private static Dictionary<string, object> CmdNewPart(Dictionary<string, object> prm)
     {
+        if (IsTeamcenterManaged())
+            return CmdTcCreateItem(prm);
+
         var s = Session.GetSession();
         string path = Str(prm, "path", "");
         if (string.IsNullOrEmpty(path))
-            throw new ArgumentException("Parameter 'path' is required (e.g. C:\\path\\to\\part.prt).");
+            throw new ArgumentException("Parameter 'path' is required in Native mode (e.g. C:\\path\\to\\part.prt).");
         if (!path.EndsWith(".prt", StringComparison.OrdinalIgnoreCase))
             path += ".prt";
 
@@ -464,7 +924,6 @@ public class NxMcpBridge
         bool overwrite = Bool(prm, "overwrite", true);
         if (File.Exists(path))
         {
-            // Close if already open in session
             foreach (BasePart bp in s.Parts)
             {
                 if (string.Equals(bp.FullPath, path, StringComparison.OrdinalIgnoreCase))
@@ -500,8 +959,16 @@ public class NxMcpBridge
     private static Dictionary<string, object> CmdOpenPart(Dictionary<string, object> prm)
     {
         var s = Session.GetSession();
-        string path = Str(prm, "path", "");
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        string path = Str(prm, "path", "").Trim();
+        if (string.IsNullOrEmpty(path))
+        {
+            string itemId = Str(prm, "item_id", "").Trim();
+            if (!string.IsNullOrEmpty(itemId))
+                path = "@DB/" + itemId + "/" + Str(prm, "revision", "A");
+        }
+        if (string.IsNullOrEmpty(path))
+            throw new ArgumentException("Specify 'path' (local .prt or @DB/ItemID/Rev) or 'item_id'.");
+        if (!path.StartsWith("@DB/", StringComparison.OrdinalIgnoreCase) && !File.Exists(path))
             throw new FileNotFoundException("Part file not found: " + path);
 
         PartLoadStatus ls;
@@ -521,22 +988,68 @@ public class NxMcpBridge
             { "units", (bp.PartUnits == BasePart.Units.Millimeters) ? "mm" : "inch" },
             { "bodies", p != null ? GetAllBodies(p).Length : 0 },
             { "features", p != null ? p.Features.ToArray().Length : 0 },
-            { "unloaded_components", unloaded }
+            { "unloaded_components", unloaded },
+            { "is_teamcenter_managed", IsTeamcenterManaged() }
         });
     }
 
     private static Dictionary<string, object> CmdSavePart(Dictionary<string, object> prm)
     {
+        var s = Session.GetSession();
         Part p = RequireWorkPart();
-        string saveAs = Str(prm, "save_as", "");
+        string saveAs = Str(prm, "save_as", "").Trim();
+
+        if (IsTeamcenterManaged() && string.IsNullOrEmpty(saveAs))
+        {
+            try
+            {
+                var pdm = s.PdmSession;
+                var saveType = SmartSaveBuilder.SaveType.SaveWorkPartOnly;
+                MethodInfo mCtx = pdm.GetType().GetMethod("CreateSmartSaveContext");
+                MethodInfo mWithCtx = pdm.GetType().GetMethod("CreateSmartSaveBuilderWithContext");
+                if (mCtx != null && mWithCtx != null)
+                {
+                    object ctx = mCtx.Invoke(pdm, new object[] { saveType });
+                    SmartSaveBuilder sb = (SmartSaveBuilder)mWithCtx.Invoke(pdm, new object[] { ctx });
+                    try { sb.Commit(); }
+                    finally
+                    {
+                        sb.Destroy();
+                        var disp = ctx as IDisposable;
+                        if (disp != null) disp.Dispose();
+                    }
+                }
+                else
+                {
+                    SmartSaveBuilder sb = pdm.CreateSmartSaveBuilder(saveType);
+                    try { sb.Commit(); }
+                    finally { sb.Destroy(); }
+                }
+                return Ok(new Dictionary<string, object> {
+                    { "full_path", p.FullPath },
+                    { "saved_via", "teamcenter_smart_save" }
+                });
+            }
+            catch (Exception ex)
+            {
+                return Err(
+                    "Teamcenter SmartSave failed: " + ex.Message,
+                    ex.GetType().Name,
+                    "Check whether this item is Checked Out and Writable (not Released/Locked) in Teamcenter.");
+            }
+        }
+
         PartSaveStatus st;
         if (!string.IsNullOrEmpty(saveAs))
         {
-            if (!saveAs.EndsWith(".prt", StringComparison.OrdinalIgnoreCase))
+            if (!saveAs.StartsWith("@DB/", StringComparison.OrdinalIgnoreCase) && !saveAs.EndsWith(".prt", StringComparison.OrdinalIgnoreCase))
                 saveAs += ".prt";
-            string dir = Path.GetDirectoryName(saveAs);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
+            if (!saveAs.StartsWith("@DB/", StringComparison.OrdinalIgnoreCase))
+            {
+                string dir = Path.GetDirectoryName(saveAs);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+            }
             st = p.SaveAs(saveAs);
         }
         else
@@ -663,6 +1176,7 @@ public class NxMcpBridge
             { "name", p.Name },
             { "full_path", p.FullPath },
             { "units", UnitsName(p) },
+            { "is_teamcenter_managed", IsTeamcenterManaged() },
             { "body_count", bodies.Length },
             { "bodies", bodiesList },
             { "feature_count", feats.Length },
@@ -688,10 +1202,10 @@ public class NxMcpBridge
 
         bool isMm = (p.PartUnits == BasePart.Units.Millimeters);
         Unit[] units = new Unit[] {
-            (Unit)p.UnitCollection.FindObject(isMm ? "SquareMilliMeter" : "SquareInch"),
-            (Unit)p.UnitCollection.FindObject(isMm ? "CubicMilliMeter" : "CubicInch"),
-            (Unit)p.UnitCollection.FindObject("Kilogram"),
-            (Unit)p.UnitCollection.FindObject(isMm ? "MilliMeter" : "Inch")
+            FindUnit(p, isMm ? "SquareMilliMeter" : "SquareInch", "Area"),
+            FindUnit(p, isMm ? "CubicMilliMeter" : "CubicInch", "Volume"),
+            FindUnit(p, "Kilogram", "Mass"),
+            FindUnit(p, isMm ? "MilliMeter" : "Inch", "Length")
         };
 
         var mb = p.MeasureManager.NewMassProperties(units, 0.99, targetBodies);
@@ -2054,6 +2568,7 @@ public class NxMcpBridge
                 stp.InputFile = p.FullPath;
                 stp.OutputFile = outPath;
                 string defFile = Path.Combine(baseDir, "STEP214UG", "ugstep214.def");
+                if (!File.Exists(defFile)) defFile = Path.Combine(baseDir, "TRANSLATORS", "step214", "ugstep214.def");
                 if (File.Exists(defFile)) stp.SettingsFile = defFile;
                 stp.ObjectTypes.Solids = true;
                 stp.ObjectTypes.Surfaces = true;
@@ -2148,19 +2663,23 @@ public class NxMcpBridge
         Part p = RequireWorkPart();
         s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Import");
 
-        string path = Str(prm, "input_path", "");
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        string path = Str(prm, "input_path", "").Trim();
+        if (string.IsNullOrEmpty(path) || (!path.StartsWith("@DB/", StringComparison.OrdinalIgnoreCase) && !File.Exists(path)))
             throw new FileNotFoundException("Input file not found: " + path);
 
         string format = Str(prm, "format", "").ToLowerInvariant();
         if (string.IsNullOrEmpty(format))
         {
-            string ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-            if (ext == "prt") format = "component";
-            else if (ext == "stp" || ext == "step") format = "step";
-            else if (ext == "igs" || ext == "iges") format = "iges";
-            else if (ext == "x_t" || ext == "xmt_txt") format = "parasolid";
-            else format = ext;
+            if (path.StartsWith("@DB/", StringComparison.OrdinalIgnoreCase)) format = "component";
+            else
+            {
+                string ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+                if (ext == "prt") format = "component";
+                else if (ext == "stp" || ext == "step") format = "step";
+                else if (ext == "igs" || ext == "iges") format = "iges";
+                else if (ext == "x_t" || ext == "xmt_txt") format = "parasolid";
+                else format = ext;
+            }
         }
 
         if (format == "component" || format == "prt" || format == "assembly")
@@ -2251,7 +2770,7 @@ public class NxMcpBridge
         var s = Session.GetSession();
         string code = Str(prm, "code", "");
         if (string.IsNullOrEmpty(code))
-            throw new ArgumentException("Parameter 'code' (Python 3.4 NXOpen script) is required.");
+            throw new ArgumentException("Parameter 'code' (NXOpen Python script) is required.");
 
         string tmpDir = Path.Combine(Path.GetTempPath(), "nx_mcp_py");
         if (!Directory.Exists(tmpDir)) Directory.CreateDirectory(tmpDir);
@@ -2270,7 +2789,7 @@ public class NxMcpBridge
         sb.AppendLine("    _buf = io.StringIO()");
         sb.AppendLine("    _old_out = sys.stdout");
         sb.AppendLine("    sys.stdout = _buf");
-        sb.AppendLine("    _payload = {'ok': True}");
+        sb.AppendLine("    _payload = {'ok': True, 'python_version': sys.version.split()[0]}");
         sb.AppendLine("    try:");
         sb.AppendLine("        session = NXOpen.Session.GetSession()");
         sb.AppendLine("        uf = NXOpen.UF.UFSession.GetUFSession()");
@@ -2291,7 +2810,7 @@ public class NxMcpBridge
         sb.AppendLine("        with open(r'" + outPath + "', 'w') as _f:");
         sb.AppendLine("            json.dump(_payload, _f, default=str)");
 
-        File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
+        File.WriteAllText(scriptPath, sb.ToString(), Utf8NoBom);
         try
         {
             s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Python Script");
@@ -2300,9 +2819,7 @@ public class NxMcpBridge
 
             if (File.Exists(outPath))
             {
-                var ser = new JavaScriptSerializer();
-                var parsed = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(outPath, new UTF8Encoding(false)));
-                return parsed;
+                return JsonCodec.DeserializeDict(File.ReadAllText(outPath, Utf8NoBom).TrimStart('\uFEFF'));
             }
             return Err("Python script executed but produced no output file.");
         }
@@ -2454,8 +2971,14 @@ public class NxMcpBridge
     {
         var s = Session.GetSession();
         Part p = RequireWorkPart();
-        string path = Str(prm, "part_path", "");
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        string path = Str(prm, "part_path", "").Trim();
+        if (string.IsNullOrEmpty(path))
+        {
+            string itemId = Str(prm, "item_id", "").Trim();
+            if (!string.IsNullOrEmpty(itemId))
+                path = "@DB/" + itemId + "/" + Str(prm, "revision", "A");
+        }
+        if (string.IsNullOrEmpty(path) || (!path.StartsWith("@DB/", StringComparison.OrdinalIgnoreCase) && !File.Exists(path)))
             throw new FileNotFoundException("Component .prt file not found: " + path);
 
         var mark = s.SetUndoMark(Session.MarkVisibility.Visible, "MCP Add Component");

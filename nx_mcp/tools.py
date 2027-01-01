@@ -1,11 +1,11 @@
-"""Local-LLM-optimized tool catalog and dispatcher for Siemens NX 11.0.
+"""Local-LLM-optimized tool catalog (39 tools) for Siemens NX 2412/2414 & Teamcenter.
 
-Design principles for local models (Qwen, Llama, Mistral, DeepSeek, Gemma, Phi):
-- Flat, predictable parameter names with clear defaults (mm, Z-up, origin [0,0,0]).
-- Concise descriptions that minimize prompt-token overhead.
-- Smart edge/face filters (e.g. 'top', 'vertical', 'circular') so models don't
-  have to guess low-level B-rep tags.
-- Full OpenAI/Ollama tool-schema export via export_openai_tools().
+Includes:
+- Native CAD modeling, sketching, features, measurements, viewport, import/export
+- Full NX Assembly management, constraints, kinematic joint rotation & interference check
+- Sanctioned Teamcenter Managed Mode (NXOpen.PDM / UFUgmgr / @DB/) tools
+- Tool-profile filtering ('core', 'modeling', 'teamcenter', 'full') to keep prompt
+  token overhead minimal for smaller 7B-14B local LLMs (Qwen, Llama, DeepSeek, Mistral).
 """
 
 
@@ -42,54 +42,59 @@ TOOLS = [
     # --- A. Session & Part Lifecycle ---
     {
         "name": "nx_status",
-        "description": "Check live Siemens NX 11.0 connection, version, active work part, and open parts.",
+        "description": "Check live Siemens NX connection, version, transport (TCP/File-IPC), Teamcenter mode, active work part, and open parts.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "nx_launch",
-        "description": "Launch Siemens NX 11.0 GUI with the MCP bridge active (no-op if already running).",
+        "description": "Attach to active NX session, or launch native NX GUI with MCP bridge (in Teamcenter mode, open NX via Teamcenter and play bridge/nx_mcp_journal_bridge.py).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "wait_timeout": {"type": "number", "default": 45, "description": "Max seconds to wait for NX startup."},
+                "wait_timeout": {"type": "number", "default": 60, "description": "Max seconds to wait for NX startup."},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "nx_new_part",
-        "description": "Create a new NX 11.0 .prt file and make it the active work/display part.",
+        "description": "Create a new NX part (Native mode: .prt path; Teamcenter Managed mode: auto-routes to Teamcenter Item creation using item_type/item_id/revision/folder).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Full output path ending in .prt."},
+                "path": {"type": "string", "description": "Full .prt path (Native mode) or item name fallback."},
                 "units": {"type": "string", "enum": ["mm", "inch"], "default": "mm"},
                 "overwrite": {"type": "boolean", "default": True},
+                "item_type": {"type": "string", "default": "Item", "description": "Teamcenter Item Type (e.g. 'Item', 'Design')."},
+                "item_id": {"type": "string", "description": "Optional Teamcenter Item ID (auto-assigned if omitted)."},
+                "revision": {"type": "string", "description": "Optional Teamcenter Revision (e.g. 'A' or '00')."},
+                "folder": {"type": "string", "default": ":Newstuff", "description": "Teamcenter destination folder."},
+                "template": {"type": "string", "description": "Optional template path or @DB/TemplateID/Rev."},
             },
-            "required": ["path"],
             "additionalProperties": False,
         },
     },
     {
         "name": "nx_open_part",
-        "description": "Open an existing Siemens NX .prt file in live NX 11.0.",
+        "description": "Open an existing NX part from local disk (.prt) OR Teamcenter (@DB/ItemID/Rev or item_id + revision).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Full path to existing .prt file."},
+                "path": {"type": "string", "description": "Full local .prt path OR Teamcenter @DB/ItemID/Rev spec."},
+                "item_id": {"type": "string", "description": "Teamcenter Item ID (alternative to path)."},
+                "revision": {"type": "string", "default": "A", "description": "Teamcenter Revision ID when item_id is given."},
                 "fit_view": {"type": "boolean", "default": True},
             },
-            "required": ["path"],
             "additionalProperties": False,
         },
     },
     {
         "name": "nx_save_part",
-        "description": "Save the active work part, or Save As to a new .prt path.",
+        "description": "Save the active work part (uses Teamcenter SmartSave automatically in Managed mode, or disk Save/SaveAs in Native mode).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "save_as": {"type": "string", "description": "Optional new .prt path for Save As."},
+                "save_as": {"type": "string", "description": "Optional new .prt path (Native mode Save As)."},
             },
             "additionalProperties": False,
         },
@@ -100,8 +105,8 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "save": {"type": "boolean", "default": False, "description": "Save before closing."},
-                "all": {"type": "boolean", "default": False, "description": "Close all open parts."},
+                "save": {"type": "boolean", "default": False},
+                "all": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -110,11 +115,11 @@ TOOLS = [
     # --- B. Inspection, Measurement & Viewport ---
     {
         "name": "nx_inspect_part",
-        "description": "Get compact summary of active part: units, bodies (bbox/faces/edges), feature tree, sketches, expressions, and assembly components.",
+        "description": "Get compact summary of active part: units, Teamcenter metadata, bodies (bbox/faces/edges), features, sketches, expressions, and assembly components.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "max_items": {"type": "integer", "default": 60, "description": "Max features/expressions to list."},
+                "max_items": {"type": "integer", "default": 60},
             },
             "additionalProperties": False,
         },
@@ -126,7 +131,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "body_index": {"type": "integer", "description": "Specific body index; omit for all solid bodies."},
-                "density_kg_m3": {"type": "number", "description": "Material density in kg/m^3 (e.g. 7850 steel, 2700 Al, 1240 PLA)."},
+                "density_kg_m3": {"type": "number", "description": "Material density in kg/m^3 (7850 steel, 2700 Al, 1020 ABS, 1240 PLA)."},
             },
             "additionalProperties": False,
         },
@@ -168,7 +173,7 @@ TOOLS = [
     },
     {
         "name": "nx_undo",
-        "description": "Undo the last N operations in NX 11.0.",
+        "description": "Undo the last N operations in NX.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -185,7 +190,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prefix": {"type": "string", "description": "Optional case-insensitive name prefix filter."},
+                "prefix": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -196,14 +201,10 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Expression name (single update)."},
-                "value": _num_or_expr("Numeric value or formula string (e.g. 50 or 'length/2')."),
-                "expressions": {
-                    "type": "object",
-                    "description": "Batch map of {name: value_or_formula}.",
-                    "additionalProperties": True,
-                },
-                "unit": {"type": "string", "description": "Optional NX unit name (e.g. MilliMeter, Degrees)."},
+                "name": {"type": "string"},
+                "value": _num_or_expr("Numeric value or formula string."),
+                "expressions": {"type": "object", "additionalProperties": True},
+                "unit": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -215,9 +216,9 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "operation": {"type": "string", "enum": ["suppress", "unsuppress", "delete", "rename"]},
-                "feature_name": {"type": "string", "description": "Exact feature name (e.g. 'Block(0)')."},
-                "feature_index": {"type": "integer", "description": "0-based index from nx_inspect_part."},
-                "new_name": {"type": "string", "description": "New name when operation='rename'."},
+                "feature_name": {"type": "string"},
+                "feature_index": {"type": "integer"},
+                "new_name": {"type": "string"},
             },
             "required": ["operation"],
             "additionalProperties": False,
@@ -232,11 +233,11 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "origin": _vec3("Corner origin [x, y, z].", [0, 0, 0]),
-                "length": _num_or_expr("X dimension (number or expression)."),
-                "width": _num_or_expr("Y dimension (number or expression)."),
-                "height": _num_or_expr("Z dimension (number or expression)."),
+                "length": _num_or_expr("X dimension."),
+                "width": _num_or_expr("Y dimension."),
+                "height": _num_or_expr("Z dimension."),
                 "boolean": _bool_enum(),
-                "target_body_index": {"type": "integer", "description": "Target body index for unite/subtract/intersect."},
+                "target_body_index": {"type": "integer"},
             },
             "required": ["length", "width", "height"],
             "additionalProperties": False,
@@ -300,11 +301,7 @@ TOOLS = [
             "properties": {
                 "operation": {"type": "string", "enum": ["unite", "subtract", "intersect"]},
                 "target_body_index": {"type": "integer", "default": 0},
-                "tool_body_indices": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "List of tool body indices (e.g. [1]).",
-                },
+                "tool_body_indices": {"type": "array", "items": {"type": "integer"}},
                 "keep_target": {"type": "boolean", "default": False},
                 "keep_tool": {"type": "boolean", "default": False},
             },
@@ -318,24 +315,18 @@ TOOLS = [
         "name": "nx_create_sketch",
         "description": (
             "Create a 2D sketch on XY/XZ/YZ (with optional offset or custom normal) containing entities: "
-            "rectangle {type:'rectangle',x,y,width,height,centered}, circle {type:'circle',cx,cy,radius}, "
-            "line {type:'line',x1,y1,x2,y2}, arc {type:'arc',cx,cy,radius,start_angle,end_angle}, "
-            "polygon {type:'polygon',cx,cy,radius,sides,rotation_deg}, or polyline {type:'polyline',points:[[x,y],...],closed}."
+            "rectangle, circle, line, arc, polygon, or polyline."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Optional sketch name."},
+                "name": {"type": "string"},
                 "plane": {"type": "string", "enum": ["XY", "XZ", "YZ"], "default": "XY"},
-                "offset": {"type": "number", "default": 0, "description": "Offset distance along plane normal."},
-                "origin": _vec3("Optional custom plane origin [x, y, z]."),
-                "normal": _vec3("Optional custom plane normal [nx, ny, nz]."),
+                "offset": {"type": "number", "default": 0},
+                "origin": _vec3("Optional custom plane origin."),
+                "normal": _vec3("Optional custom plane normal."),
                 "x_axis": _vec3("Optional custom sketch X axis."),
-                "entities": {
-                    "type": "array",
-                    "items": {"type": "object"},
-                    "description": "List of 2D curve entity dicts.",
-                },
+                "entities": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["entities"],
             "additionalProperties": False,
@@ -347,12 +338,12 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "sketch_name": {"type": "string", "description": "Sketch name (omit to use most recent sketch)."},
+                "sketch_name": {"type": "string"},
                 "start_distance": _num_or_expr("Start limit distance (default 0)."),
                 "end_distance": _num_or_expr("End limit distance (default 25)."),
-                "symmetric": {"type": "boolean", "default": False, "description": "Extrude symmetrically by end_distance in both directions."},
-                "direction": _vec3("Optional custom extrusion vector (default: sketch normal)."),
-                "draft_angle": {"type": "number", "default": 0, "description": "Optional draft angle in degrees."},
+                "symmetric": {"type": "boolean", "default": False},
+                "direction": _vec3("Optional custom extrusion vector."),
+                "draft_angle": {"type": "number", "default": 0},
                 "boolean": _bool_enum(),
                 "target_body_index": {"type": "integer"},
             },
@@ -365,10 +356,10 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "sketch_name": {"type": "string", "description": "Sketch name (omit for most recent)."},
-                "axis_origin": _vec3("Point on revolve axis [x, y, z].", [0, 0, 0]),
-                "axis_direction": _vec3("Axis direction vector [dx, dy, dz].", [0, 0, 1]),
-                "axis_preset": {"type": "string", "enum": ["X", "Y", "Z"], "description": "Shortcut for world X/Y/Z axis."},
+                "sketch_name": {"type": "string"},
+                "axis_origin": _vec3("Point on revolve axis.", [0, 0, 0]),
+                "axis_direction": _vec3("Axis direction vector.", [0, 0, 1]),
+                "axis_preset": {"type": "string", "enum": ["X", "Y", "Z"]},
                 "start_angle": _num_or_expr("Start angle in degrees (default 0)."),
                 "end_angle": _num_or_expr("End angle in degrees (default 360)."),
                 "boolean": _bool_enum(),
@@ -381,7 +372,7 @@ TOOLS = [
     # --- F. Engineering Detail Features ---
     {
         "name": "nx_edge_blend",
-        "description": "Apply fillets (edge blends) to a body using edge_indices or smart edge_filter ('all','top','bottom','vertical','horizontal','circular','linear').",
+        "description": "Apply fillets (edge blends) using edge_indices or smart edge_filter ('all','top','bottom','vertical','horizontal','circular','linear').",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -392,11 +383,7 @@ TOOLS = [
                     "enum": ["all", "top", "bottom", "vertical", "horizontal", "circular", "linear"],
                     "default": "all",
                 },
-                "edge_indices": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "Explicit edge indices from nx_inspect_body_topology (overrides edge_filter).",
-                },
+                "edge_indices": {"type": "array", "items": {"type": "integer"}},
             },
             "required": ["radius"],
             "additionalProperties": False,
@@ -410,8 +397,8 @@ TOOLS = [
             "properties": {
                 "body_index": {"type": "integer", "default": 0},
                 "distance": _num_or_expr("Primary chamfer offset."),
-                "distance2": _num_or_expr("Optional second offset for asymmetric chamfer."),
-                "angle": _num_or_expr("Optional angle in degrees for offset+angle chamfer."),
+                "distance2": _num_or_expr("Optional second offset."),
+                "angle": _num_or_expr("Optional angle in degrees."),
                 "edge_filter": {
                     "type": "string",
                     "enum": ["all", "top", "bottom", "vertical", "horizontal", "circular", "linear"],
@@ -425,7 +412,7 @@ TOOLS = [
     },
     {
         "name": "nx_shell",
-        "description": "Hollow out a solid body with constant wall thickness, piercing faces via face_filter or face_indices.",
+        "description": "Hollow out a solid body with wall thickness, piercing faces via face_filter or face_indices.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -437,7 +424,7 @@ TOOLS = [
                     "default": "top",
                 },
                 "face_indices": {"type": "array", "items": {"type": "integer"}},
-                "outward": {"type": "boolean", "default": False, "description": "Thicken outward instead of inward."},
+                "outward": {"type": "boolean", "default": False},
             },
             "required": ["thickness"],
             "additionalProperties": False,
@@ -450,15 +437,15 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "target_body_index": {"type": "integer", "default": 0},
-                "position": _vec3("Entry center point [x, y, z] on the surface."),
-                "direction": _vec3("Drilling direction vector into the part.", [0, 0, -1]),
+                "position": _vec3("Entry center point [x, y, z]."),
+                "direction": _vec3("Drilling direction vector.", [0, 0, -1]),
                 "diameter": _num_or_expr("Main hole diameter."),
-                "depth": {"type": "number", "default": 20, "description": "Hole depth (ignored if through_all=true)."},
+                "depth": {"type": "number", "default": 20},
                 "through_all": {"type": "boolean", "default": False},
-                "counterbore_diameter": {"type": "number", "description": "Optional counterbore diameter."},
-                "counterbore_depth": {"type": "number", "description": "Optional counterbore depth."},
-                "countersink_diameter": {"type": "number", "description": "Optional countersink top diameter."},
-                "countersink_angle": {"type": "number", "default": 90, "description": "Countersink included angle in degrees."},
+                "counterbore_diameter": {"type": "number"},
+                "counterbore_depth": {"type": "number"},
+                "countersink_diameter": {"type": "number"},
+                "countersink_angle": {"type": "number", "default": 90},
             },
             "required": ["position", "diameter"],
             "additionalProperties": False,
@@ -472,32 +459,32 @@ TOOLS = [
             "properties": {
                 "body_index": {"type": "integer", "default": 0},
                 "mode": {"type": "string", "enum": ["translate", "rotate", "mirror", "linear_pattern", "circular_pattern"]},
-                "copy": {"type": "boolean", "default": False, "description": "Copy instead of moving original (always true for patterns)."},
-                "copies": {"type": "integer", "default": 1, "description": "Number of copies for copy/pattern modes."},
-                "delta": _vec3("Translation step [dx, dy, dz] for translate/linear_pattern."),
-                "axis_origin": _vec3("Axis point [x, y, z] for rotate/circular_pattern.", [0, 0, 0]),
-                "axis_direction": _vec3("Axis vector [dx, dy, dz] for rotate/circular_pattern.", [0, 0, 1]),
-                "angle_deg": _num_or_expr("Rotation step in degrees for rotate/circular_pattern."),
-                "plane_origin": _vec3("Mirror plane point [x, y, z] for mirror.", [0, 0, 0]),
-                "plane_normal": _vec3("Mirror plane normal [nx, ny, nz] for mirror.", [1, 0, 0]),
+                "copy": {"type": "boolean", "default": False},
+                "copies": {"type": "integer", "default": 1},
+                "delta": _vec3("Translation step [dx, dy, dz]."),
+                "axis_origin": _vec3("Axis point.", [0, 0, 0]),
+                "axis_direction": _vec3("Axis vector.", [0, 0, 1]),
+                "angle_deg": _num_or_expr("Rotation step in degrees."),
+                "plane_origin": _vec3("Mirror plane point.", [0, 0, 0]),
+                "plane_normal": _vec3("Mirror plane normal.", [1, 0, 0]),
             },
             "required": ["mode"],
             "additionalProperties": False,
         },
     },
 
-    # --- G. Exchange, Assemblies & Custom NXOpen Scripting ---
+    # --- G. Exchange & Custom NXOpen Python Scripting ---
     {
         "name": "nx_export",
-        "description": "Export the active NX 11.0 part to STL (3D printing), STEP (AP214/AP203), IGES, DXF, DWG, or Parasolid (.x_t).",
+        "description": "Export active part to local disk as STL, STEP (AP214/AP203), IGES, DXF, DWG, or Parasolid (.x_t).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "format": {"type": "string", "enum": ["stl", "step", "step214", "step203", "iges", "dxf", "dwg", "parasolid"]},
-                "output_path": {"type": "string", "description": "Full output file path."},
-                "body_index": {"type": "integer", "description": "Optional specific body index (STL only)."},
-                "triangle_tol": {"type": "number", "default": 0.025, "description": "STL triangle chord tolerance."},
-                "adjacency_tol": {"type": "number", "default": 0.025, "description": "STL adjacency tolerance."},
+                "output_path": {"type": "string"},
+                "body_index": {"type": "integer"},
+                "triangle_tol": {"type": "number", "default": 0.025},
+                "adjacency_tol": {"type": "number", "default": 0.025},
             },
             "required": ["format", "output_path"],
             "additionalProperties": False,
@@ -505,15 +492,15 @@ TOOLS = [
     },
     {
         "name": "nx_import",
-        "description": "Import STEP, IGES, or Parasolid geometry into active part, OR add an existing .prt file as an Assembly Component.",
+        "description": "Import STEP, IGES, or Parasolid into active part, OR add a .prt / @DB/Item/Rev as an Assembly Component.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "input_path": {"type": "string", "description": "Full path to file to import (.prt/.stp/.igs/.x_t)."},
-                "format": {"type": "string", "enum": ["component", "step", "iges", "parasolid"], "description": "Auto-detected from extension if omitted."},
-                "component_name": {"type": "string", "description": "Component name when adding a .prt assembly component."},
-                "position": _vec3("Assembly component placement [x, y, z].", [0, 0, 0]),
-                "rotation_deg": _vec3("Assembly component Euler ZYX angles [rx, ry, rz] in deg.", [0, 0, 0]),
+                "input_path": {"type": "string", "description": "Local file path or @DB/ItemID/Rev."},
+                "format": {"type": "string", "enum": ["component", "step", "iges", "parasolid"]},
+                "component_name": {"type": "string"},
+                "position": _vec3("Component placement [x, y, z].", [0, 0, 0]),
+                "rotation_deg": _vec3("Component Euler ZYX angles.", [0, 0, 0]),
                 "reference_set": {"type": "string", "default": "MODEL"},
             },
             "required": ["input_path"],
@@ -523,46 +510,41 @@ TOOLS = [
     {
         "name": "nx_run_nxopen_python",
         "description": (
-            "Advanced: Execute custom Python 3.4 NXOpen code directly inside the live NX 11.0 session. "
+            "Advanced: Execute custom NXOpen Python code inside the live NX session (Python 3.11 in NX 2412/2414). "
             "Pre-bound variables: session, uf, work_part. Assign JSON-serializable output to 'result' or print to stdout."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "Python 3.4 compatible NXOpen code (no f-strings)."},
+                "code": {"type": "string", "description": "NXOpen Python code."},
             },
             "required": ["code"],
             "additionalProperties": False,
         },
     },
 
-    # --- H. Native NX 11.0 Assembly Management, Constraints & Kinematics ---
+    # --- H. Native NX Assembly Management, Constraints & Kinematics ---
     {
         "name": "nx_assembly_list",
-        "description": "Inspect the full assembly tree (components, paths, positions, orientation matrices) and all assembly constraints with solver status.",
+        "description": "Inspect the full assembly tree (components, paths, positions, matrices) and all assembly constraints with solver status.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "nx_assembly_add_component",
-        "description": "Add a .prt file as a component in the active NX assembly at position [x,y,z] and orientation (rotation_deg or matrix_3x3), optionally applying a Fix constraint.",
+        "description": "Add a .prt file or Teamcenter @DB/ItemID/Rev as a component in the active NX assembly with optional Fix constraint.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "part_path": {"type": "string", "description": "Full path to component .prt file."},
-                "component_name": {"type": "string", "description": "Unique name for this component instance."},
+                "part_path": {"type": "string", "description": "Local .prt path OR Teamcenter @DB/ItemID/Rev."},
+                "item_id": {"type": "string", "description": "Teamcenter Item ID (alternative to part_path)."},
+                "revision": {"type": "string", "default": "A"},
+                "component_name": {"type": "string"},
                 "position": _vec3("Placement origin [x, y, z].", [0, 0, 0]),
-                "rotation_deg": _vec3("Euler ZYX rotation [rx, ry, rz] in degrees.", [0, 0, 0]),
-                "matrix_3x3": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 9,
-                    "maxItems": 9,
-                    "description": "Optional exact 3x3 orientation matrix [Xx,Xy,Xz,Yx,Yy,Yz,Zx,Zy,Zz] (overrides rotation_deg).",
-                },
+                "rotation_deg": _vec3("Euler ZYX rotation [rx, ry, rz] in deg.", [0, 0, 0]),
+                "matrix_3x3": {"type": "array", "items": {"type": "number"}, "minItems": 9, "maxItems": 9},
                 "reference_set": {"type": "string", "default": "Entire Part"},
-                "fix": {"type": "boolean", "default": False, "description": "Lock component with a native NX Fix assembly constraint."},
+                "fix": {"type": "boolean", "default": False},
             },
-            "required": ["part_path"],
             "additionalProperties": False,
         },
     },
@@ -572,24 +554,20 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "component_name": {"type": "string", "description": "Single component name to move."},
-                "component_names": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Multiple components to move/rotate together (e.g. kinematic robot link chain).",
-                },
+                "component_name": {"type": "string"},
+                "component_names": {"type": "array", "items": {"type": "string"}},
                 "delta": _vec3("Translation vector [dx, dy, dz]."),
                 "axis_origin": _vec3("Joint rotation axis origin [x, y, z]."),
                 "axis_direction": _vec3("Joint rotation axis direction [dx, dy, dz]."),
-                "angle_deg": {"type": "number", "description": "Rotation angle in degrees around axis."},
-                "rotation_deg": _vec3("Euler ZYX rotation [rx, ry, rz] around world origin."),
+                "angle_deg": {"type": "number"},
+                "rotation_deg": _vec3("Euler ZYX rotation [rx, ry, rz]."),
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "nx_assembly_constrain",
-        "description": "Create a native NX 11.0 Assembly Constraint (fix, touch, align, concentric, distance, parallel, perpendicular, angle, bond, align_lock, hinge) and solve.",
+        "description": "Create a native NX Assembly Constraint (fix, touch, align, concentric, distance, parallel, perpendicular, angle, bond, align_lock, hinge) and solve.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -597,16 +575,16 @@ TOOLS = [
                     "type": "string",
                     "enum": ["fix", "touch", "align", "concentric", "distance", "parallel", "perpendicular", "angle", "bond", "align_lock", "hinge"],
                 },
-                "component1": {"type": "string", "description": "First component name."},
-                "component2": {"type": "string", "description": "Second component name (required except for 'fix')."},
-                "face_index1": {"type": "integer", "description": "Face index on component1 body."},
-                "face_index2": {"type": "integer", "description": "Face index on component2 body."},
+                "component1": {"type": "string"},
+                "component2": {"type": "string"},
+                "face_index1": {"type": "integer"},
+                "face_index2": {"type": "integer"},
                 "body_index1": {"type": "integer", "default": 0},
                 "body_index2": {"type": "integer", "default": 0},
-                "uses_axis1": {"type": "boolean", "description": "Use cylinder/cone axis of face1."},
-                "uses_axis2": {"type": "boolean", "description": "Use cylinder/cone axis of face2."},
+                "uses_axis1": {"type": "boolean"},
+                "uses_axis2": {"type": "boolean"},
                 "alignment": {"type": "string", "enum": ["infer", "co_align", "contra_align"]},
-                "value": _num_or_expr("Distance (mm) or angle (deg) for distance/angle constraints."),
+                "value": _num_or_expr("Distance (mm) or angle (deg)."),
             },
             "required": ["constraint_type", "component1"],
             "additionalProperties": False,
@@ -614,7 +592,7 @@ TOOLS = [
     },
     {
         "name": "nx_assembly_manage",
-        "description": "Suppress, unsuppress, delete, rename a component, switch work component (in-context editing), or run pairwise solid interference detection across the assembly.",
+        "description": "Suppress, unsuppress, delete, rename a component, switch work component, or run pairwise solid interference detection.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -622,17 +600,103 @@ TOOLS = [
                     "type": "string",
                     "enum": ["suppress", "unsuppress", "delete", "rename", "set_work_component", "check_interference"],
                 },
-                "component_name": {"type": "string", "description": "Target component name (empty resets to top assembly for set_work_component)."},
-                "new_name": {"type": "string", "description": "New name when operation='rename'."},
+                "component_name": {"type": "string"},
+                "new_name": {"type": "string"},
             },
             "required": ["operation"],
+            "additionalProperties": False,
+        },
+    },
+
+    # --- I. Teamcenter Managed Mode (NXOpen.PDM / UFUgmgr) ---
+    {
+        "name": "nx_tc_status",
+        "description": "Inspect Teamcenter Managed Mode state, active part Item ID / Revision / Dataset / PDM attributes, and whether the part is writable or read-only/released.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "nx_tc_search",
+        "description": "Query Teamcenter revisions for a known Item ID, or list all currently loaded Teamcenter-managed parts in the NX session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "item_id": {"type": "string", "description": "Teamcenter Item ID to query revisions for (omit to list loaded TC parts)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nx_tc_create_item",
+        "description": "Create a new Teamcenter-managed NX part using official NXOpen.PDM PartOperationCreateBuilder + FileNew (respects BMIDE naming rules & permissions).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "item_type": {"type": "string", "default": "Item", "description": "Teamcenter Item Type (e.g. 'Item', 'Design')."},
+                "item_id": {"type": "string", "description": "Optional Item ID (auto-generated by Teamcenter if omitted)."},
+                "revision": {"type": "string", "description": "Optional Revision ID (e.g. 'A' or '00')."},
+                "name": {"type": "string", "description": "Optional Item Name / Description."},
+                "folder": {"type": "string", "default": ":Newstuff", "description": "Teamcenter destination folder."},
+                "units": {"type": "string", "enum": ["mm", "inch"], "default": "mm"},
+                "template": {"type": "string", "description": "Optional Teamcenter template spec (e.g. '@DB/model-plain-1-mm-template/A')."},
+                "application": {"type": "string", "default": "ModelTemplate", "description": "ModelTemplate or AssemblyTemplate."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nx_tc_export_native",
+        "description": "Export the active Teamcenter-managed part to a local neutral CAD file (STEP, STL, Parasolid, IGES) for offline analysis or 3D printing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "enum": ["step", "step214", "stl", "parasolid", "iges"], "default": "step"},
+                "output_path": {"type": "string", "description": "Local destination path (e.g. C:\\temp\\part.stp)."},
+                "triangle_tol": {"type": "number", "default": 0.025},
+            },
+            "required": ["output_path"],
             "additionalProperties": False,
         },
     },
 ]
 
 
-# Map MCP tool names -> NX bridge action names
+# Local-LLM curated tool profiles to reduce prompt tokens for smaller 7B-14B models
+_PROFILES = {
+    "core": {
+        "nx_status", "nx_tc_status", "nx_new_part", "nx_open_part", "nx_save_part",
+        "nx_inspect_part", "nx_measure_mass_properties", "nx_view_control",
+        "nx_create_block", "nx_create_cylinder", "nx_create_sketch", "nx_extrude",
+        "nx_create_hole", "nx_export",
+    },
+    "modeling": {
+        "nx_status", "nx_launch", "nx_new_part", "nx_open_part", "nx_save_part", "nx_close_part",
+        "nx_inspect_part", "nx_measure_mass_properties", "nx_inspect_body_topology", "nx_view_control", "nx_undo",
+        "nx_list_expressions", "nx_set_expression", "nx_manage_feature",
+        "nx_create_block", "nx_create_cylinder", "nx_create_cone", "nx_create_sphere", "nx_boolean",
+        "nx_create_sketch", "nx_extrude", "nx_revolve",
+        "nx_edge_blend", "nx_chamfer", "nx_shell", "nx_create_hole", "nx_transform_body",
+        "nx_export", "nx_import",
+    },
+    "teamcenter": {
+        "nx_status", "nx_tc_status", "nx_tc_search", "nx_tc_create_item", "nx_tc_export_native",
+        "nx_open_part", "nx_save_part", "nx_close_part",
+        "nx_inspect_part", "nx_measure_mass_properties", "nx_inspect_body_topology", "nx_view_control", "nx_undo",
+        "nx_list_expressions", "nx_set_expression", "nx_manage_feature",
+        "nx_create_block", "nx_create_cylinder", "nx_create_sketch", "nx_extrude",
+        "nx_edge_blend", "nx_chamfer", "nx_create_hole",
+        "nx_assembly_list", "nx_assembly_add_component", "nx_assembly_manage",
+    },
+}
+
+
+def get_tools_for_profile(profile="full"):
+    p = (profile or "full").strip().lower()
+    allowed = _PROFILES.get(p)
+    if not allowed:
+        return list(TOOLS)
+    return [t for t in TOOLS if t["name"] in allowed]
+
+
 _ACTION_MAP = {
     "nx_status": "status",
     "nx_new_part": "new_part",
@@ -668,6 +732,10 @@ _ACTION_MAP = {
     "nx_assembly_move_component": "assembly_move",
     "nx_assembly_constrain": "assembly_constrain",
     "nx_assembly_manage": "assembly_manage",
+    "nx_tc_status": "tc_status",
+    "nx_tc_search": "tc_search",
+    "nx_tc_create_item": "tc_create_item",
+    "nx_tc_export_native": "export",
 }
 
 
@@ -676,19 +744,33 @@ def dispatch_tool(name, arguments, client):
     args = dict(arguments or {})
 
     if name == "nx_launch":
-        wait = float(args.get("wait_timeout", 45.0))
+        wait = float(args.get("wait_timeout", 60.0))
         return client.launch_nx(wait_timeout=wait)
 
     if name == "nx_status":
         if client.is_alive(timeout=1.5):
-            return client.call("status", {}, timeout=5.0)
+            res = client.call("status", {}, timeout=5.0)
+            res["transport"] = client.active_transport()
+            return res
         return {
             "ok": True,
             "connected": False,
             "nx_running": False,
             "bridge_endpoint": "%s:%d" % (client.host, client.port),
-            "hint": "NX 11.0 MCP bridge is not active yet. Call nx_launch to start NX 11.0.",
+            "ipc_dir": client.ipc_dir,
+            "hint": (
+                "NX bridge is not connected yet. In Native mode call nx_launch; "
+                "in Teamcenter mode open NX via Teamcenter and play bridge/nx_mcp_journal_bridge.py (Alt+F8)."
+            ),
         }
+
+    if name == "nx_open_part" and not args.get("path") and args.get("item_id"):
+        rev = args.get("revision", "A")
+        args["path"] = "@DB/%s/%s" % (args["item_id"], rev)
+
+    if name == "nx_assembly_add_component" and not args.get("part_path") and args.get("item_id"):
+        rev = args.get("revision", "A")
+        args["part_path"] = "@DB/%s/%s" % (args["item_id"], rev)
 
     if name == "nx_transform_body":
         mode = str(args.get("mode", "")).lower()
@@ -702,10 +784,10 @@ def dispatch_tool(name, arguments, client):
     return client.call(action, args)
 
 
-def export_openai_tools():
-    """Export all tools in OpenAI/Ollama/LM-Studio function-calling format."""
+def export_openai_tools(profile="full"):
+    """Export tools in OpenAI/Ollama/LM-Studio function-calling format."""
     out = []
-    for t in TOOLS:
+    for t in get_tools_for_profile(profile):
         out.append(
             {
                 "type": "function",

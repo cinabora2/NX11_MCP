@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    SDK-style .NET 8 project for Siemens NX 2412 / NX 2414 (NXBIN\managed_core).
+    Build via: python build_bridge.py   (or: dotnet build bridge\NxMcpBridge.csproj -c Release)
+    All NXOpen references use Private=False (Copy Local = False) so NX injects its own runtime assemblies.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <OutputType>Library</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>NxMcpBridge</AssemblyName>
+    <UGII_BASE_DIR Condition="'$(UGII_BASE_DIR)' == ''">C:\Program Files\Siemens\NX2412</UGII_BASE_DIR>
+    <NxManagedDir Condition="Exists('$(UGII_BASE_DIR)\NXBIN\managed_core\NXOpen.dll')">$(UGII_BASE_DIR)\NXBIN\managed_core</NxManagedDir>
+    <NxManagedDir Condition="'$(NxManagedDir)' == ''">$(UGII_BASE_DIR)\NXBIN\managed</NxManagedDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="NxMcpBridge.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="NXOpen">
+      <HintPath>$(NxManagedDir)\NXOpen.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="NXOpen.UF">
+      <HintPath>$(NxManagedDir)\NXOpen.UF.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="NXOpen.Utilities">
+      <HintPath>$(NxManagedDir)\NXOpen.Utilities.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="NXOpenUI">
+      <HintPath>$(NxManagedDir)\NXOpenUI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

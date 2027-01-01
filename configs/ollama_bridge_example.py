@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Zero-dependency example: Connect a local Ollama / LM Studio / llama.cpp model to Siemens NX 11.0 via nx_mcp.
+"""Zero-dependency example: Connect a local Ollama / LM Studio / llama.cpp model to Siemens NX (11.0 / 2412 / 2414 + Teamcenter) via nx_mcp.
 
 Works with any OpenAI-compatible local chat/completions endpoint:
   - Ollama:     http://127.0.0.1:11434/v1/chat/completions  (e.g. qwen2.5-coder:14b, llama3.1:8b)
   - LM Studio:  http://127.0.0.1:1234/v1/chat/completions
   - llama.cpp:  http://127.0.0.1:8080/v1/chat/completions
 
-Usage:
-  1. Start nx_mcp HTTP server in one terminal:
-       python server.py --http --port 8765
-  2. Run this script in another terminal:
-       python configs/ollama_bridge_example.py --model qwen2.5-coder:7b "100x60x20 mm plaka yap, ortasina 20 mm delik ac ve STL olarak kaydet"
+Usage (NX 2414 + Teamcenter):
+  1. Open NX 2414 from Teamcenter, then play bridge\\nx_mcp_journal_bridge.py (Alt+F8).
+  2. Start nx_mcp HTTP server in one terminal:
+       python server.py --http --port 8765 --profile teamcenter --transport auto --no-auto-launch
+  3. Run this script in another terminal:
+       python configs/ollama_bridge_example.py --model qwen2.5-coder:14b "Aktif Teamcenter parcasini incele, hacim ve kutle ozelliklerini raporla"
 """
 
 import argparse
@@ -43,15 +44,15 @@ def mcp_call_tool(mcp_url, name, arguments, call_id):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Local LLM -> Siemens NX 11.0 MCP Agent Bridge")
+    p = argparse.ArgumentParser(description="Local LLM -> Siemens NX (11.0 / 2412 / 2414 + Teamcenter) MCP Agent Bridge")
     p.add_argument("prompt", help="CAD instruction for the local LLM")
     p.add_argument("--llm-url", default="http://127.0.0.1:11434/v1/chat/completions", help="OpenAI-compatible local LLM URL")
-    p.add_argument("--model", default="qwen2.5-coder:7b", help="Local model name")
+    p.add_argument("--model", default="qwen2.5-coder:14b", help="Local model name")
     p.add_argument("--mcp-base", default="http://127.0.0.1:8765", help="nx_mcp HTTP base URL")
     p.add_argument("--max-steps", type=int, default=12, help="Max tool-calling rounds")
     args = p.parse_args()
 
-    # Fetch OpenAI-formatted tools directly from nx_mcp
+    # Fetch OpenAI-formatted tools directly from nx_mcp (already filtered by server --profile)
     tools = http_json(args.mcp_base.rstrip("/") + "/tools")["tools"]
     mcp_rpc_url = args.mcp_base.rstrip("/") + "/mcp"
 
@@ -59,10 +60,11 @@ def main():
         {
             "role": "system",
             "content": (
-                "You are a Siemens NX 11.0 CAD automation assistant. "
-                "Use the provided tools to create, inspect, modify, and export 3D parts in millimeters (mm). "
-                "Always create or open a .prt file before modeling, verify results with nx_measure_mass_properties "
-                "or nx_inspect_part, and save before finishing."
+                "You are a Siemens NX (11.0 / 2412 / 2414) & Teamcenter CAD automation assistant. "
+                "First check nx_status (and nx_tc_status if Teamcenter Managed Mode is active). "
+                "In Teamcenter Managed Mode, never invent local .prt paths for new parts (use nx_tc_create_item) "
+                "and check is_read_only before editing; if read-only/released, inform the user to check out or revise in Teamcenter. "
+                "Work in millimeters (mm), verify results with nx_measure_mass_properties or nx_inspect_part, and save cleanly."
             ),
         },
         {"role": "user", "content": args.prompt},
