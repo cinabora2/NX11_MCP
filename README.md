@@ -6,6 +6,42 @@
 
 ---
 
+## Yerel LLM / Coding Agent İçin Otomatik Kurulum Talimatı
+
+> **Kullanıcıya Not:** Başka bir bilgisayarda bu klasörü açıp yerel LLM'e / ajana *"README.md dosyasını oku ve nx_mcp kurulumunu yap"* demeniz yeterlidir. Aşağıdaki blok, ajanın tek başına yapabileceği adımları ve sizden isteyeceği tek GUI adımını açıkça tarif eder.
+
+```text
+[AGENT KURULUM PROTOKOLU — BU ADIMLARI SIRAYLA UYGULA]
+1. Bu proje %100 Python standart kutuphanesidir (pip install YAPMA, internet gerekmez).
+2. Proje kok dizinini tespit et (<ROOT>) ve Python 3.8+ yolunu bul:
+   - Once `python --version` dene.
+   - Yoksa `%UGII_BASE_DIR%\NXBIN\python\python.exe` (veya `C:\Program Files\Siemens\NX2414\NXBIN\python\python.exe` / `NX2412`) kullan.
+3. Cevrimdisi saglik testini calistir:
+   `python "<ROOT>\tests\test_offline_2414.py"`
+   -> "ALL 5 NX 2414 + TEAMCENTER OFFLINE VERIFICATION SUITES PASSED!" cikmalidir.
+4. Kullanicinin MCP istemcisi (LM Studio / Cline / Cursor / Claude Desktop) icin
+   `<ROOT>\configs\nx2414_teamcenter_mcp.json` dosyasindaki `server.py` yolunu `<ROOT>\server.py`
+   ile guncelle (veya Ollama / Open-WebUI kullaniliyorsa HTTP sunucusunu su komutla baslat:
+   `python "<ROOT>\server.py" --http --host 127.0.0.1 --port 8765 --profile teamcenter --transport auto --no-auto-launch`).
+5. Kullaniciya SADECE su tek GUI adimini yapmasini soyle ve onayini bekle:
+   - Teamcenter uzerinden NX 2414'u normal ac.
+   - NX icinde `Alt+F8` (Menu -> Tools -> Automation -> Journal -> Play) tuslarina bas.
+   - `<ROOT>\bridge\nx_mcp_journal_bridge.py` dosyasini secip Run tikla.
+   - Listing Window'da `[NX_MCP] Python Journal Bridge ACTIVE` yazisini gorunce haber ver.
+6. Kullanici hazir dediginde canli baglantiyi dogrula:
+   - `python "<ROOT>\cli.py" status`
+   - `python "<ROOT>\cli.py" tc-status`
+   - Eger TCP baglantisi firewall tarafindan engellenirse HIC TAKILMA, dogrudan
+     `--transport file_ipc` ile tekrarla ve MCP config'te `--transport` degerini `file_ipc` yap.
+7. Kurallar:
+   - Teamcenter Managed Mode aktifse her zaman once `nx_tc_status` kontrol et.
+   - `is_read_only: true` veya Released parcalarda zorlama yapma; kullanicidan Teamcenter'da
+     Check-Out veya Revise yapmasini iste.
+   - Is bitince kopruyu `python "<ROOT>\cli.py" stop-bridge` ile temizce kapat.
+```
+
+---
+
 ## Mimari: Çift Köprü & Çift Taşıma (Dual-Bridge & Dual-Transport)
 
 ```
