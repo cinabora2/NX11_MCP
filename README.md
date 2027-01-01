@@ -49,31 +49,124 @@
 
 ---
 
-## Hızlı Başlangıç (NX 2414 + Teamcenter)
+## Gereksinimler
 
-### Adım 1: NX 2414'ü Teamcenter üzerinden normal şekilde açın
+- **Python 3.8 veya üstü** (sıfır dış paket — `pip install` gerekmez, internetsiz iç ağda doğrudan çalışır).
+  - *İpucu:* Hedef PC'de sistem Python'u hiç kurulu değilse, NX 2414'ün kendi gömülü Python'u (`%UGII_BASE_DIR%\NXBIN\python\python.exe`) doğrudan kullanılabilir.
+- **Siemens NX 2412 / 2414** (Teamcenter Managed Mode veya Native) — veya **NX 11.0** (Native).
+- **Yerel LLM İstemcisi:** Tool-calling (function calling) destekleyen bir model (örn. `qwen2.5-coder:14b/32b`, `qwen3`, `llama3.1:8b+`) + LM Studio / Ollama / Open-WebUI / Cline / Cursor.
+
+---
+
+## Adım Adım Çalıştırma Rehberi (NX 2414 + Teamcenter)
+
+### Adım 1: Projeyi Hedef Bilgisayara Alın
+Projeyi (`2414` branch'i) USB / iç ağ / git üzerinden hedef bilgisayarda kullanıcı klasörünüze veya Masaüstüne koyun (admin yetkisi veya `Program Files` izni **gerekmez**):
+```powershell
+# Git ile çekiyorsanız:
+git clone <repo_url> C:\Users\<kullanici>\Desktop\nx_mcp
+cd C:\Users\<kullanici>\Desktop\nx_mcp
+git checkout 2414
+```
+*(Klasörü doğrudan kopyaladıysanız sadece o klasöre `cd` ile girmeniz yeterli.)*
+
+### Adım 2: Çevrimdışı Sağlık Testini Çalıştırın (Opsiyonel ama Önerilir)
+NX'i açmadan önce Python ve tüm bileşenlerin sorunsuz çalıştığını doğrulayın:
+```powershell
+python tests\test_offline_2414.py
+```
+`ALL 5 NX 2414 + TEAMCENTER OFFLINE VERIFICATION SUITES PASSED!` çıktısını görmelisiniz.
+
+### Adım 3: NX 2414'ü Teamcenter Üzerinden Normal Şekilde Açın
 Kurumsal başlatıcınız (Teamcenter Rich Client / Active Workspace) ile her zamanki gibi oturum açıp NX 2414'ü başlatın.
+- Mevcut bir parçayı düzenleyecekseniz Teamcenter'da **Check-Out** (yazılabilir) durumda olduğundan emin olun.
 
-### Adım 2: Köprüyü NX içinde çalıştırın (1 tık, lisanssız)
-1. NX menüsünden: **Menu → Tools → Automation → Journal → Play** (veya **`Alt+F8`**)
-2. `nx_mcp\bridge\nx_mcp_journal_bridge.py` dosyasını seçip **Run** tıklayın.
-3. Listing Window'da `[NX_MCP] Python Journal Bridge ACTIVE` mesajını gördüğünüzde NX hazırdır.
+### Adım 4: NX İçinde MCP Köprüsünü Başlatın (1 Tık, Lisanssız / İmzasız)
+1. NX 2414 penceresinde **`Alt+F8`** tuşlarına basın (veya **Menu → Tools → Automation → Journal → Play**).
+2. `nx_mcp\bridge\nx_mcp_journal_bridge.py` dosyasını seçip **Run** butonuna tıklayın.
+3. Açılan **Listing Window** penceresinde şu bilgiyi gördüğünüzde köprü hazırdır:
+   ```text
+   [NX_MCP] Python Journal Bridge ACTIVE (Zero-License Mode)
+     Teamcenter : MANAGED MODE
+     TCP        : 127.0.0.1:19876  (veya firewall engellediyse: disabled (using File-IPC))
+     File-IPC   : C:\Users\<kullanici>\AppData\Local\nx_mcp_ipc
+   ```
 
-### Adım 3: Bağlantıyı test edin
+### Adım 5: Bağlantıyı CLI ile Doğrulayın
+Yeni bir PowerShell penceresinde proje klasörüne girip test edin:
 ```powershell
 python cli.py status
 python cli.py tc-status
 ```
-Köprüyü NX içinden temizce durdurmak için:
+- Kurumsal güvenlik duvarı yerel TCP portunu engelliyorsa `auto` mod otomatik olarak **File-IPC**'ye düşer. Doğrudan soketsiz modu zorlamak için:
+  ```powershell
+  python cli.py --transport file_ipc status
+  python cli.py --transport file_ipc tc-status
+  ```
+
+### Adım 6: Yerel LLM / MCP İstemcisini Bağlayın
+
+#### Seçenek A — LM Studio / Cline / Cursor / Antigravity (`stdio` Modu)
+[`configs/nx2414_teamcenter_mcp.json`](configs/nx2414_teamcenter_mcp.json) dosyasındaki `server.py` yolunu hedef PC'deki gerçek yola göre güncelleyip istemcinizin MCP ayarlarına yapıştırın:
+```json
+{
+  "mcpServers": {
+    "nx2414-teamcenter": {
+      "command": "python",
+      "args": [
+        "C:\\Users\\<kullanici>\\Desktop\\nx_mcp\\server.py",
+        "--profile", "teamcenter",
+        "--transport", "auto",
+        "--no-auto-launch"
+      ]
+    }
+  }
+}
+```
+> **Firewall TCP'yi tamamen kapatıyorsa:** `"--transport", "file_ipc"` kullanın.
+> **Sistem Python'u yoksa:** `"command"` alanına `"C:\\Program Files\\Siemens\\NX2414\\NXBIN\\python\\python.exe"` yazabilirsiniz.
+
+#### Seçenek B — Ollama / Open-WebUI / Yerel GPU Sunucusu (`HTTP` Modu)
+Terminal 1 — MCP HTTP sunucusunu başlatın:
+```powershell
+python server.py --http --host 127.0.0.1 --port 8765 --profile teamcenter --transport auto --no-auto-launch
+```
+Sunulan uç noktalar:
+- `POST http://127.0.0.1:8765/mcp` — Standart MCP JSON-RPC 2.0
+- `GET  http://127.0.0.1:8765/tools` — OpenAI / Ollama uyumlu araç şemaları
+- `GET  http://127.0.0.1:8765/health` — Sunucu, profil, taşıma ve NX bağlantı durumu
+
+Terminal 2 — Örnek Ollama ajanı ile doğrudan komut gönderme:
+```powershell
+python configs\ollama_bridge_example.py --model qwen2.5-coder:14b "Aktif Teamcenter parcasini incele, kutle ozelliklerini raporla ve C:\temp\parca.stp olarak disa aktar"
+```
+
+#### Model Boyutuna Göre Önerilen `--profile` Seçimi
+- **7B – 8B modeller:** `--profile core` (14 temel araç — minimum token)
+- **14B modeller (Teamcenter):** `--profile teamcenter` (26 araç — önerilen)
+- **14B – 32B (Native CAD):** `--profile modeling` (29 araç)
+- **32B+ / büyük modeller:** `--profile full` (39 araç)
+
+### Adım 7: İşiniz Bitince Köprüyü Temizce Durdurun
+NX 2414'ü kapatmadan önce veya işiniz bittiğinde köprüyü durdurmak için:
 ```powershell
 python cli.py stop-bridge
 ```
+*(Alternatif: `%LOCALAPPDATA%\nx_mcp_ipc` içine `STOP` adında boş bir dosya oluşturmanız da köprüyü anında temizce kapatır.)*
 
-### Adım 4: Yerel LLM / MCP İstemcisini bağlayın
-Hazır konfigürasyon: [`configs/nx2414_teamcenter_mcp.json`](configs/nx2414_teamcenter_mcp.json)
+---
+
+## Native Mod Çalıştırma (Teamcenter'sız NX 11.0 / 2414)
+
+Teamcenter olmayan yerel bir iş istasyonunda (ör. NX 11.0 veya Native NX 2414) hem `Alt+F8` Python Journal köprüsünü hem de derlenmiş `.NET` DLL köprüsünü kullanabilirsiniz:
 ```powershell
-# HTTP modu (Ollama / Open-WebUI / yerel GPU sunucusu):
-python server.py --http --port 8765 --profile teamcenter --transport auto --no-auto-launch
+# 1. C# köprüsünü kurulu NX sürümüne göre otomatik derle (.NET 8 veya .NET 4.x):
+python build_bridge.py --force
+# (Author lisansınız varsa imzalamak için: python build_bridge.py --force --sign)
+
+# 2. NX'i MCP köprüsüyle başlat ve kontrol et:
+python cli.py launch
+python cli.py status
 ```
 
 ---
